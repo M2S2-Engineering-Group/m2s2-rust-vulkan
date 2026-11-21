@@ -3,6 +3,7 @@
 //! `#[allow(dead_code)]`: not wired into the render path until spec 022's Task 4 -- same
 //! ahead-of-first-caller convention `headless.rs` already uses for `create_texture`.
 #![allow(dead_code)]
+use super::mesh::LocalBounds;
 use crate::math::{Mat4, Vec3, Vector3Ops};
 
 /// Plane coefficients with a unit-length `normal`: a world-space point `p` is on the frustum's
@@ -104,10 +105,82 @@ impl Frustum {
     }
 }
 
+/// Transform a local-space sphere into world space by `model`: `center` moves as a point;
+/// `radius` scales by the largest of `model`'s 3 basis-column lengths (the largest axis scale),
+/// which is conservative under non-uniform scale -- it can only overestimate the true extent
+/// along the other axes, never underestimate it (a false cull).
+fn transform_sphere(center: Vec3, radius: f32, model: Mat4) -> (Vec3, f32) {
+    let get = |r: usize, c: usize| model.get(r, c).expect("4x4 matrix has every entry");
+    let column_length = |c: usize| Vec3::new(get(0, c), get(1, c), get(2, c)).length();
+    let scale = [column_length(0), column_length(1), column_length(2)]
+        .into_iter()
+        .fold(0.0f32, f32::max);
+    let world_center = Vec3::new(
+        get(0, 0) * center.x() + get(0, 1) * center.y() + get(0, 2) * center.z() + get(0, 3),
+        get(1, 0) * center.x() + get(1, 1) * center.y() + get(1, 2) * center.z() + get(1, 3),
+        get(2, 0) * center.x() + get(2, 1) * center.y() + get(2, 2) * center.z() + get(2, 3),
+    );
+    (world_center, radius * scale)
+}
+
+/// Transform a local-space AABB into world space by `model`: all 8 corners are transformed as
+/// points, then the result is the component-wise min/max of those 8 -- conservative and correct
+/// for any rotation, at the cost of looseness vs. a true oriented box.
+fn transform_aabb(min: Vec3, max: Vec3, model: Mat4) -> (Vec3, Vec3) {
+    let get = |r: usize, c: usize| model.get(r, c).expect("4x4 matrix has every entry");
+    let transform_point = |p: Vec3| {
+        Vec3::new(
+            get(0, 0) * p.x() + get(0, 1) * p.y() + get(0, 2) * p.z() + get(0, 3),
+            get(1, 0) * p.x() + get(1, 1) * p.y() + get(1, 2) * p.z() + get(1, 3),
+            get(2, 0) * p.x() + get(2, 1) * p.y() + get(2, 2) * p.z() + get(2, 3),
+        )
+    };
+    let xs = [min.x(), max.x()];
+    let ys = [min.y(), max.y()];
+    let zs = [min.z(), max.z()];
+    let mut world_min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut world_max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let p = transform_point(Vec3::new(x, y, z));
+                world_min = Vec3::new(
+                    world_min.x().min(p.x()),
+                    world_min.y().min(p.y()),
+                    world_min.z().min(p.z()),
+                );
+                world_max = Vec3::new(
+                    world_max.x().max(p.x()),
+                    world_max.y().max(p.y()),
+                    world_max.z().max(p.z()),
+                );
+            }
+        }
+    }
+    (world_min, world_max)
+}
+
+/// Transform `bounds` into world space by `model` and test it against `frustum`.
+pub(crate) fn is_visible(bounds: &LocalBounds, model: Mat4, frustum: &Frustum) -> bool {
+    match *bounds {
+        LocalBounds::Sphere { center, radius } => {
+            let (center, radius) = transform_sphere(center, radius, model);
+            frustum.intersects_sphere(center, radius)
+        }
+        LocalBounds::Aabb { min, max } => {
+            let (min, max) = transform_aabb(min, max, model);
+            frustum.intersects_aabb(min, max)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Frustum;
-    use crate::math::{look_at, perspective, to_radians, Vec3};
+    use super::{is_visible, transform_aabb, transform_sphere, Frustum};
+    use crate::math::{
+        look_at, perspective, rotate, to_radians, translate, Mat4, Transform4x4, Vec3, Vector3Ops,
+    };
+    use crate::renderer::mesh::LocalBounds;
 
     fn test_frustum() -> Frustum {
         // Eye at (0,0,5) looking at the origin, 90-degree vertical FOV, near 0.1, far 100.
@@ -176,5 +249,45 @@ mod tests {
         assert!(
             test_frustum().intersects_aabb(Vec3::new(-20.0, -1.0, -1.0), Vec3::new(20.0, 1.0, 1.0))
         );
+    }
+
+    #[test]
+    fn transform_sphere_scales_radius_by_largest_axis_conservatively() {
+        // Non-uniform scale (1, 1, 3) composed with a 45-degree rotation about Y: the true max
+        // extent along any axis is 3x the local radius, never less.
+        let model = rotate(&Vec3::new(0.0, 1.0, 0.0), to_radians(45.0))
+            * Mat4::scale(Vec3::new(1.0, 1.0, 3.0));
+        let (_, radius) = transform_sphere(Vec3::new(0.0, 0.0, 0.0), 1.0, model);
+        assert!(radius >= 3.0 - 1e-4);
+    }
+
+    #[test]
+    fn transform_aabb_covers_a_rotated_unit_cube_conservatively() {
+        let model = rotate(&Vec3::new(0.0, 1.0, 0.0), to_radians(45.0));
+        let (min, max) =
+            transform_aabb(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.0), model);
+        // True rotated half-extent along X/Z is sqrt(2) ~= 1.4142; Y is unchanged at 1.0.
+        assert!(max.x() >= std::f32::consts::SQRT_2 - 1e-3);
+        assert!(max.z() >= std::f32::consts::SQRT_2 - 1e-3);
+        assert!((max.y() - 1.0).abs() < 1e-4);
+        assert_eq!(min, Vec3::new(-max.x(), -max.y(), -max.z())); // symmetric cube, symmetric rotation about the origin
+    }
+
+    #[test]
+    fn is_visible_dispatches_sphere_and_aabb_the_same_as_frustum_methods() {
+        let frustum = test_frustum();
+        let sphere = LocalBounds::Sphere {
+            center: Vec3::new(0.0, 0.0, 0.0),
+            radius: 0.1,
+        };
+        let aabb = LocalBounds::Aabb {
+            min: Vec3::new(-0.1, -0.1, -0.1),
+            max: Vec3::new(0.1, 0.1, 0.1),
+        };
+        assert!(is_visible(&sphere, Mat4::IDENTITY, &frustum));
+        assert!(is_visible(&aabb, Mat4::IDENTITY, &frustum));
+        let far_away = translate(&Vec3::new(1000.0, 0.0, 0.0));
+        assert!(!is_visible(&sphere, far_away, &frustum));
+        assert!(!is_visible(&aabb, far_away, &frustum));
     }
 }
