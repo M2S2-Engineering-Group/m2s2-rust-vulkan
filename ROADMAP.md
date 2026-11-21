@@ -107,7 +107,9 @@ management their own way).
       Metallic/roughness/emissive/normal maps/alpha remain a future PBR-materials spec.
 - [ ] **Scene graph**: hierarchical transforms — likely belongs to the *caller*, not this library, given the
       no-ownership architecture; decide explicitly and document it rather than let it default
-- [ ] **Frustum culling**: basic visibility culling before draw submission
+- [x] **Frustum culling**: basic visibility culling before draw submission — per-mesh
+      `BoundingVolume` (sphere/AABB) choice, camera-frustum test applied before the main pass's
+      draw submission; the shadow pass always renders the full scene — [spec 022](specs/022-frustum-culling.md).
 
 **Milestone**: load and render an external glTF model with materials, through the resource-handle API rather
 than raw Vulkan handles.

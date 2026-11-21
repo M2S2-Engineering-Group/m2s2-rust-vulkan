@@ -1,6 +1,8 @@
 # 022: Frustum culling
 
-**Status**: Draft.
+**Status**: Implemented; unit tests and real-hardware GPU acceptance verified on Apple M5 / MoltenVK
+(2026-11-20), including a full `cargo test -- --ignored` run (35/35 pass, all pre-existing goldens
+byte-identical).
 **Roadmap item**: Phase 3 "Frustum culling: basic visibility culling before draw submission".
 **Dependencies**: Spec 006's `Camera` (`view`/`proj`); spec 007's `Object`/per-object model matrix;
 spec 015's `MeshId`/renderer-owned mesh store (`mesh.rs`); spec 016's contiguous-run instance
@@ -175,4 +177,71 @@ the actual integration more than a first read of "filter the object list" sugges
 
 ## Outcome
 
-(Filled in after implementation.)
+Implemented as specified, with one significant design correction found during implementation (see
+Interactions, above, and the "filtered list vs. mask" ruling below).
+
+**Public API**: `BoundingVolume { Sphere, Aabb }` (default `Sphere`) and
+`create_mesh_with_options(vertices, indices, BoundingVolume)` landed exactly as specified, on both
+`VulkanRenderer` and `HeadlessRenderer`, mirroring the `create_texture`/`create_texture_with_options`
+precedent. `RendererStats` gained `visible_objects`/`culled_objects`, and `Diagnostics::format`'s
+`Scene:` line gained a `| {visible}/{total} objects ({culled} culled)` segment.
+
+**The filtered-list vs. mask correction**: the spec's original Public API/Interactions/Test-plan
+sections assumed culling would produce a compacted `Vec<Object>` fed straight into the existing
+batching/draw path, requiring no change to `command.rs`. Implementation found this unworkable:
+`command.rs`'s `record` writes exactly one `InstanceData` per object into the per-frame instance
+buffer, in the original object list's order, and *both* the shadow pass and the main pass index into
+that same buffer by position. A compacted main-pass-only list would either desync from the buffer's
+actual layout or require the buffer to hold two different layouts at once (doubling its capacity) —
+precisely the "new Vulkan object/pipeline state" this spec's own Non-Goals ruled out. The actual
+design: `culling::visible_mask(objects, view_proj, owner, meshes) -> Vec<bool>` (same length as
+`objects`, not a filtered copy), threaded through a new `emit_object_draws(..., visible: Option<&[bool]>,
+...)` parameter. `None` reproduces every pre-existing caller's behavior exactly (verified: all of
+`command.rs`'s pre-existing batching tests pass unchanged). The main pass passes `Some(&mask)`; the
+shadow pass's call always passes `None`, so it keeps drawing the full scene regardless of camera
+visibility — confirmed on real hardware via the pre-existing shadow goldens remaining byte-identical.
+One consequence worth naming plainly: a culled object breaks a same-mesh/same-texture batching run
+exactly like a mesh/texture change would, since a single instanced draw call cannot skip one instance
+in the middle. A culled object *between* two otherwise-batchable survivors costs one extra draw call —
+a missed optimization, never a correctness bug — while consecutive survivors with no culled object
+between them still batch into one draw, identical to pre-culling behavior.
+
+**Bounding volumes**: `compute_local_bounds` lives in `mesh.rs` next to `BoundingVolume`/`LocalBounds`,
+computed once per mesh at upload time from its vertex positions (sphere: centroid + max distance to
+any vertex; AABB: per-component min/max). `culling.rs`'s `transform_sphere`/`transform_aabb` apply the
+object's model matrix conservatively (sphere radius scaled by the largest basis-column length; AABB
+recomputed from its 8 transformed corners) — both proven never to under-estimate under a non-uniform
+scale + rotation test case.
+
+**Open questions, resolved**:
+- Plane-extraction convention: row-major storage, `M * v` with `v` as a column vector (confirmed
+  against `m2s2-math`'s actual source, not assumed) — Vulkan's `[0,1]` depth range needs the near
+  plane at `row2` alone (not `row2 + row3`) and far at `row3 - row2`. A real bug surfaced here during
+  Task 1 (an un-normalized far-plane normal made the sphere-vs-radius comparison meaningless) and was
+  root-caused by normalizing every extracted plane, not special-cased for the far plane alone.
+- `Object` gained `#[derive(Copy, Clone, Debug)]` (every field already was `Copy`) — used for the
+  `visible_mask`/diagnostic plumbing, not for building a filtered list (that approach was dropped, see
+  above).
+- Culling is applied via the mask described above, not by filtering before or after spec 016's
+  batching groups objects — the batching logic itself (`emit_object_draws`) now directly consults the
+  mask while grouping runs, which turned out to be the only workable integration point once the
+  instance-buffer-sharing constraint was understood.
+
+**Test coverage**: `culling.rs` carries 16 unit tests (frustum plane extraction/intersection,
+conservative transforms, mask computation, and two batching-interaction tests proving both the
+achievable guarantee — consecutive survivors still batch — and the accepted limitation — a culled
+object mid-run splits it into two draws). `mesh.rs` carries 3 new tests for `compute_local_bounds`.
+`diagnostics.rs`'s existing format test was extended. `command.rs`'s entire pre-existing batching test
+suite (13 tests) passes unchanged, confirming `visible: None` is a true no-op. One new headless GPU
+test (`frustum_culling_drops_only_the_out_of_view_object_and_matches_its_absence_in_pixels`) proves
+culling via `visible_objects()`/`culled_objects()`/`scene_instances()` counts rather than a pixel
+golden, per the Test-plan correction made before implementation started (a culled object and a
+GPU-clipped one are pixel-identical either way). Confirmed on real hardware (Apple M5): the full
+`cargo test -- --ignored` suite (35/35, up from 34) passes, including every pre-existing golden
+byte-identical and the shadow-specific goldens proving the shadow pass is unaffected by camera-frustum
+culling.
+
+**Not done** (manual, human-only): the spec's `[human]` acceptance criterion — visually confirming via
+`cargo run --example cube`'s F3 overlay that the culled count rises/falls correctly as the camera turns
+and that no visible object pops — was smoke-tested only (the example launches and runs without
+panicking); the harness this was implemented in has no way to observe the rendered window's content.
