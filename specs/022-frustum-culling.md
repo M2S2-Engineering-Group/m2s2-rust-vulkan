@@ -209,9 +209,16 @@ between them still batch into one draw, identical to pre-culling behavior.
 **Bounding volumes**: `compute_local_bounds` lives in `mesh.rs` next to `BoundingVolume`/`LocalBounds`,
 computed once per mesh at upload time from its vertex positions (sphere: centroid + max distance to
 any vertex; AABB: per-component min/max). `culling.rs`'s `transform_sphere`/`transform_aabb` apply the
-object's model matrix conservatively (sphere radius scaled by the largest basis-column length; AABB
-recomputed from its 8 transformed corners) — both proven never to under-estimate under a non-uniform
-scale + rotation test case.
+object's model matrix conservatively. `transform_aabb` recomputes the box from its 8 transformed
+corners, correct for any rotation. `transform_sphere` originally scaled the radius by the largest of
+`model`'s 3 basis-column lengths — correct whenever those columns stay orthogonal (true for this
+engine's own rotate-then-scale helpers), but a final-review finding caught that a caller-supplied
+model built with shear (e.g. `rotate * scale * rotate` in an order that doesn't preserve column
+orthogonality) could underestimate the true max stretch and produce a real false cull. Fixed by
+scaling by the matrix's Frobenius norm instead (`sqrt` of the sum of every entry in the upper-left 3x3
+squared), which is always `>=` the true largest singular value for *any* 3x3, at the cost of a
+slightly looser (never incorrect) bound. A regression test with a hand-verified shear case (singular
+values computed from the 2x2 block's characteristic equation) pins this.
 
 **Open questions, resolved**:
 - Plane-extraction convention: row-major storage, `M * v` with `v` as a column vector (confirmed
