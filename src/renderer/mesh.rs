@@ -9,7 +9,67 @@ use super::{
     handle,
 };
 use crate::error::{Result, VulkanError};
+use crate::math::{Vec3, Vector3Ops};
 use ash::vk;
+
+/// Per-mesh choice of local-space bounding volume used for frustum culling (spec 022). `Sphere`
+/// is cheaper (rotation-invariant, no recomputation under non-uniform scale beyond a radius
+/// scale) and is `create_mesh`'s default; `Aabb` is a tighter fit at more per-frame CPU cost.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum BoundingVolume {
+    #[default]
+    Sphere,
+    Aabb,
+}
+
+/// A mesh's local-space bounding volume, computed once at upload time from its vertex positions
+/// per the caller's `BoundingVolume` choice. Transformed into world space per-object, per-frame,
+/// by `culling::filter_visible`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum LocalBounds {
+    Sphere { center: Vec3, radius: f32 },
+    Aabb { min: Vec3, max: Vec3 },
+}
+
+/// Compute `vertices`' local-space bounding volume per `volume`. Pure, no GPU work -- called from
+/// `upload_mesh` after `validate_mesh_input` has already confirmed `vertices` is non-empty.
+pub(crate) fn compute_local_bounds(vertices: &[Vertex], volume: BoundingVolume) -> LocalBounds {
+    match volume {
+        BoundingVolume::Sphere => {
+            let count = vertices.len() as f32;
+            let sum = vertices.iter().fold(Vec3::new(0.0, 0.0, 0.0), |acc, v| {
+                Vec3::new(
+                    acc.x() + v.position.x(),
+                    acc.y() + v.position.y(),
+                    acc.z() + v.position.z(),
+                )
+            });
+            let center = Vec3::new(sum.x() / count, sum.y() / count, sum.z() / count);
+            let radius = vertices
+                .iter()
+                .map(|v| {
+                    let d = v.position;
+                    Vec3::new(d.x() - center.x(), d.y() - center.y(), d.z() - center.z()).length()
+                })
+                .fold(0.0f32, f32::max);
+            LocalBounds::Sphere { center, radius }
+        }
+        BoundingVolume::Aabb => {
+            let first = vertices[0].position;
+            let (min, max) = vertices
+                .iter()
+                .skip(1)
+                .fold((first, first), |(min, max), v| {
+                    let p = v.position;
+                    (
+                        Vec3::new(min.x().min(p.x()), min.y().min(p.y()), min.z().min(p.z())),
+                        Vec3::new(max.x().max(p.x()), max.y().max(p.y()), max.z().max(p.z())),
+                    )
+                });
+            LocalBounds::Aabb { min, max }
+        }
+    }
+}
 
 /// Opaque handle to a renderer-owned mesh: an `(owner, slot)` pair identifying one entry in the
 /// renderer's mesh store. `Copy`; valid for the lifetime of the renderer that produced it. Fields
@@ -78,6 +138,10 @@ pub(crate) struct StoredMesh {
     pub(super) vertex_buffer: Buffer,
     pub(super) index_buffer: Buffer,
     pub(super) index_count: u32,
+    // `#[allow(dead_code)]`: not read until spec 022's Task 4 wires frustum culling into the
+    // render path -- same ahead-of-first-caller convention this crate already uses elsewhere.
+    #[allow(dead_code)]
+    pub(super) bounds: LocalBounds,
 }
 
 impl StoredMesh {
@@ -99,8 +163,10 @@ pub(crate) fn upload_mesh(
     allocator: &mut Allocator,
     vertices: &[Vertex],
     indices: &[Index],
+    volume: BoundingVolume,
 ) -> Result<StoredMesh> {
     validate_mesh_input(vertices, indices)?;
+    let bounds = compute_local_bounds(vertices, volume);
     let vertex_buffer = Buffer::new_device_local(
         device,
         allocator,
@@ -125,6 +191,7 @@ pub(crate) fn upload_mesh(
         vertex_buffer,
         index_buffer,
         index_count,
+        bounds,
     })
 }
 
@@ -153,6 +220,52 @@ mod tests {
             uv: Vec2::new(0.0, 0.0),
             normal: Vec3::new(0.0, 1.0, 0.0),
         }
+    }
+
+    fn cube_vertices() -> [Vertex; 8] {
+        // A unit cube centered at the origin, side length 1 (corners at +/-0.5 on every axis).
+        // color/uv/normal are irrelevant to bounds and left at `vertex()`'s placeholder value.
+        let mut out = [vertex(); 8];
+        let corners = [-0.5f32, 0.5f32];
+        let mut i = 0;
+        for &x in &corners {
+            for &y in &corners {
+                for &z in &corners {
+                    out[i].position = Vec3::new(x, y, z);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn compute_local_bounds_sphere_covers_a_unit_cube() {
+        let vertices = cube_vertices();
+        let LocalBounds::Sphere { center, radius } =
+            compute_local_bounds(&vertices, BoundingVolume::Sphere)
+        else {
+            panic!("expected a sphere");
+        };
+        assert_eq!(center, Vec3::new(0.0, 0.0, 0.0));
+        // Half-diagonal of a unit cube: sqrt(0.5^2 * 3) ~= 0.8660.
+        assert!((radius - 0.8660254).abs() < 1e-4);
+    }
+
+    #[test]
+    fn compute_local_bounds_aabb_matches_a_unit_cube() {
+        let vertices = cube_vertices();
+        let LocalBounds::Aabb { min, max } = compute_local_bounds(&vertices, BoundingVolume::Aabb)
+        else {
+            panic!("expected an aabb");
+        };
+        assert_eq!(min, Vec3::new(-0.5, -0.5, -0.5));
+        assert_eq!(max, Vec3::new(0.5, 0.5, 0.5));
+    }
+
+    #[test]
+    fn bounding_volume_default_is_sphere() {
+        assert_eq!(BoundingVolume::default(), BoundingVolume::Sphere);
     }
 
     #[test]
@@ -236,7 +349,14 @@ mod tests {
 
         let vertices = [vertex(), vertex(), vertex()];
         let indices: [Index; 3] = [0, 1, 2];
-        let stored = upload_mesh(&device, &mut allocator, &vertices, &indices).expect("upload");
+        let stored = upload_mesh(
+            &device,
+            &mut allocator,
+            &vertices,
+            &indices,
+            BoundingVolume::default(),
+        )
+        .expect("upload");
         assert_eq!(stored.index_count, 3);
         let store = [stored];
 

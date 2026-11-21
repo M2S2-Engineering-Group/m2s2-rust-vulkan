@@ -777,8 +777,26 @@ impl VulkanRenderer {
         vertices: &[buffer::Vertex],
         indices: &[buffer::Index],
     ) -> Result<mesh::MeshId> {
+        self.create_mesh_with_options(vertices, indices, mesh::BoundingVolume::default())
+    }
+
+    /// Upload `vertices`/`indices` into a new renderer-owned mesh with an explicit `bounding_volume`
+    /// choice (e.g. `BoundingVolume::Aabb` for a tighter frustum-culling fit than the default
+    /// sphere). The mesh is freed when the renderer drops. See spec 022.
+    pub fn create_mesh_with_options(
+        &mut self,
+        vertices: &[buffer::Vertex],
+        indices: &[buffer::Index],
+        bounding_volume: mesh::BoundingVolume,
+    ) -> Result<mesh::MeshId> {
         self.ensure_not_terminal()?;
-        let stored = mesh::upload_mesh(&self.device, &mut self.allocator, vertices, indices);
+        let stored = mesh::upload_mesh(
+            &self.device,
+            &mut self.allocator,
+            vertices,
+            indices,
+            bounding_volume,
+        );
         let stored = self.guard(stored)?;
         let id = mesh::MeshId::new(self.owner_id, self.meshes.len());
         self.meshes.push(stored);

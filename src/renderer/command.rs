@@ -979,6 +979,12 @@ mod tests {
             vertex_buffer: Buffer::test_fixture(vk::Buffer::from_raw(vertex_raw)),
             index_buffer: Buffer::test_fixture(vk::Buffer::from_raw(index_raw)),
             index_count,
+            // Bounds are irrelevant to batching -- these tests predate frustum culling (spec 022)
+            // and never exercise it.
+            bounds: mesh::LocalBounds::Sphere {
+                center: crate::math::Vec3::new(0.0, 0.0, 0.0),
+                radius: 0.0,
+            },
         }
     }
 

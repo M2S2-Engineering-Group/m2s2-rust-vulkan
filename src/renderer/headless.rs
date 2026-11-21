@@ -948,12 +948,34 @@ impl HeadlessRenderer {
 
     /// Upload additional geometry using the production mesh uploader.
     pub(crate) fn create_mesh(&mut self, vertices: &[Vertex], indices: &[Index]) -> Result<MeshId> {
+        self.create_mesh_with_options(vertices, indices, mesh::BoundingVolume::default())
+    }
+
+    /// Same as `create_mesh`, with an explicit `BoundingVolume` choice. Mirrors
+    /// `VulkanRenderer::create_mesh_with_options` for parity with the production renderer. See
+    /// spec 022.
+    /// `#[allow(dead_code)]`: not yet exercised by a headless test (today's culling acceptance
+    /// test only needs the default `Sphere`), same ahead-of-first-caller convention
+    /// `create_texture_with_options` above already uses.
+    #[allow(dead_code)]
+    pub(crate) fn create_mesh_with_options(
+        &mut self,
+        vertices: &[Vertex],
+        indices: &[Index],
+        bounding_volume: mesh::BoundingVolume,
+    ) -> Result<MeshId> {
         if self.terminal {
             return Err(VulkanError::Terminal(
                 "headless renderer is terminal".into(),
             ));
         }
-        let mesh = match mesh::upload_mesh(&self.device, &mut self.allocator, vertices, indices) {
+        let mesh = match mesh::upload_mesh(
+            &self.device,
+            &mut self.allocator,
+            vertices,
+            indices,
+            bounding_volume,
+        ) {
             Ok(mesh) => mesh,
             Err(error) => {
                 if matches!(error, VulkanError::Terminal(_)) {
