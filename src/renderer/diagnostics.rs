@@ -21,6 +21,10 @@ pub struct RendererStats<'a> {
     pub scene_draw_calls: usize,
     pub submitted_indices: u64,
     pub scene_instances: usize,
+    /// Object count whose bounding volume intersected the camera's frustum (spec 022).
+    pub visible_objects: usize,
+    /// The complement of `visible_objects`: objects culled before draw submission.
+    pub culled_objects: usize,
     pub status: RenderStatus,
 }
 
@@ -60,10 +64,12 @@ impl Diagnostics {
             || "FPS: N/A | CPU frame: N/A".into(),
             |(fps, ms)| format!("FPS: {fps:.1} | CPU frame: {ms:.2} ms"),
         );
-        format!("Camera: ({:.2}, {:.2}, {:.2})\n{}\nGPU: {}\nSwapchain: {}x{} | {:?} | {} images\nScene: {} draws | {} instances | {} indices\nState: {:?}",
+        format!("Camera: ({:.2}, {:.2}, {:.2})\n{}\nGPU: {}\nSwapchain: {}x{} | {:?} | {} images\nScene: {} draws | {} instances | {} indices | {}/{} objects ({} culled)\nState: {:?}",
             camera_position[0], camera_position[1], camera_position[2], timing, stats.device_name,
             stats.extent.0, stats.extent.1, stats.color_format, stats.image_count,
-            stats.scene_draw_calls, stats.scene_instances, stats.submitted_indices, stats.status)
+            stats.scene_draw_calls, stats.scene_instances, stats.submitted_indices,
+            stats.visible_objects, stats.visible_objects + stats.culled_objects, stats.culled_objects,
+            stats.status)
     }
 }
 
@@ -103,6 +109,8 @@ mod tests {
             scene_draw_calls: 2,
             submitted_indices: 72,
             scene_instances: 5,
+            visible_objects: 4,
+            culled_objects: 1,
             status: RenderStatus::ResizePending,
         };
         let mut diagnostics = Diagnostics::default();
@@ -114,6 +122,7 @@ mod tests {
             "800x600",
             "3 images",
             "2 draws | 5 instances | 72 indices",
+            "4/5 objects (1 culled)",
             "ResizePending",
         ] {
             assert!(text.contains(expected));

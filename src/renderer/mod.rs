@@ -722,6 +722,8 @@ impl VulkanRenderer {
             scene_draw_calls: self.scene_draw_calls,
             submitted_indices: self.submitted_indices,
             scene_instances: self.scene_instances,
+            visible_objects: self.visible_objects,
+            culled_objects: self.culled_objects,
             status: match self.pending_resize {
                 Some((0, _)) | Some((_, 0)) => diagnostics::RenderStatus::Paused,
                 Some(_) => diagnostics::RenderStatus::ResizePending,
