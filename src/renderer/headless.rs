@@ -6,6 +6,7 @@ use crate::error::{Result, VulkanError};
 use crate::renderer::allocator::Allocator;
 use crate::renderer::buffer::{Buffer, Index, Vertex};
 use crate::renderer::command::{self, ObjectCommand};
+use crate::renderer::culling;
 use crate::renderer::depth::DepthResources;
 use crate::renderer::device::VulkanDevice;
 use crate::renderer::handle;
@@ -252,6 +253,8 @@ pub(crate) struct HeadlessRenderer {
     // visual match.
     scene_draw_calls: usize,
     scene_instances: usize,
+    visible_objects: usize,
+    culled_objects: usize,
     shadow: Option<ShadowResources>,
     shadow_pipeline: Option<GraphicsPipeline>,
     shadow_config: Option<DirectionalShadow>,
@@ -385,6 +388,8 @@ impl HeadlessRenderer {
             terminal: false,
             scene_draw_calls: 0,
             scene_instances: 0,
+            visible_objects: 0,
+            culled_objects: 0,
             shadow: None,
             shadow_pipeline: None,
             shadow_config: None,
@@ -482,6 +487,12 @@ impl HeadlessRenderer {
                 self.white_texture.as_ref().unwrap().set,
             )?;
         }
+        // Compute which objects' bounding volume lies inside the camera's frustum (spec 022),
+        // mirroring `VulkanRenderer::render_objects_with_text`. The shadow pass above always
+        // receives the full, unfiltered `objects` -- only the main pass's draw emission (and its
+        // matching stats re-walk below) use the mask.
+        let visible_mask =
+            culling::visible_mask(objects, camera.proj * camera.view, self.owner, &self.meshes);
         self.apply_shadow_config()?;
         if let (Some(shadow), Some(config)) = (&mut self.shadow, self.shadow_config) {
             shadow.update(0, config.light_view_proj)?;
@@ -751,6 +762,7 @@ impl HeadlessRenderer {
                 .buffer(0);
             command::emit_object_draws(
                 objects,
+                Some(visible_mask.as_slice()),
                 self.owner,
                 &self.meshes,
                 &self.texture_sets,
@@ -909,6 +921,7 @@ impl HeadlessRenderer {
             .set;
         command::emit_object_draws(
             objects,
+            Some(visible_mask.as_slice()),
             self.owner,
             &self.meshes,
             &self.texture_sets,
@@ -923,6 +936,8 @@ impl HeadlessRenderer {
         );
         self.scene_draw_calls = draw_calls;
         self.scene_instances = instances;
+        self.visible_objects = visible_mask.iter().filter(|visible| **visible).count();
+        self.culled_objects = visible_mask.len() - self.visible_objects;
 
         Ok(pixels)
     }
@@ -932,6 +947,23 @@ impl HeadlessRenderer {
     /// without reaching into private fields.
     pub(crate) fn validation_error_count(&self) -> u32 {
         self.instance.validation_error_count()
+    }
+
+    /// Object count whose bounding volume intersected the camera's frustum on the most recently
+    /// completed render (spec 022). Lets tests assert the culling result directly instead of
+    /// inferring it from pixels alone (a culled object and a GPU-clipped one look identical).
+    /// `#[allow(dead_code)]`: consumed by Task 6's GPU acceptance test.
+    #[allow(dead_code)]
+    pub(crate) fn visible_objects(&self) -> usize {
+        self.visible_objects
+    }
+
+    /// The complement of `visible_objects`: how many of the most recent render's objects were
+    /// culled before draw submission.
+    /// `#[allow(dead_code)]`: consumed by Task 6's GPU acceptance test.
+    #[allow(dead_code)]
+    pub(crate) fn culled_objects(&self) -> usize {
+        self.culled_objects
     }
 
     /// Draw-call count from the most recently completed render: one per run of consecutive objects
@@ -2149,6 +2181,21 @@ mod tests {
                 Err(VulkanError::ValidationError(_))
             ));
         }
+        // Review Focus (spec 022): an invalid handle must still reject the whole frame even when
+        // that object sits far outside the camera's frustum -- handle validation runs over the
+        // full object list before frustum culling ever gets a chance to filter anything out.
+        assert!(matches!(
+            renderer.render_frame(
+                &[
+                    mesh_object(mesh, 0.0),
+                    mesh_object(MeshId::new(handle::next_owner_id(), 0), 1000.0),
+                ],
+                camera,
+                &light,
+                &[]
+            ),
+            Err(VulkanError::ValidationError(_))
+        ));
         let mut object = mesh_object(mesh, 0.0);
         object.material.texture = Some(texture::TextureId::new(handle::next_owner_id(), 0));
         assert!(matches!(

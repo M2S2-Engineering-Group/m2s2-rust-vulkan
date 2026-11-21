@@ -3,7 +3,8 @@
 //! `#[allow(dead_code)]`: not wired into the render path until spec 022's Task 4 -- same
 //! ahead-of-first-caller convention `headless.rs` already uses for `create_texture`.
 #![allow(dead_code)]
-use super::mesh::LocalBounds;
+use super::mesh::{self, LocalBounds, StoredMesh};
+use super::scene::Object;
 use crate::math::{Mat4, Vec3, Vector3Ops};
 
 /// Plane coefficients with a unit-length `normal`: a world-space point `p` is on the frustum's
@@ -174,13 +175,45 @@ pub(crate) fn is_visible(bounds: &LocalBounds, model: Mat4, frustum: &Frustum) -
     }
 }
 
+/// Compute, for each of `objects` in order, whether its mesh's bounding volume intersects the
+/// frustum built from `view_proj` -- a same-length mask, not a compacted list: `command.rs`'s
+/// `emit_object_draws` shares one instance buffer between the shadow pass (which must keep
+/// drawing every object, full stop -- see spec 022's non-goals) and the main pass, so the main
+/// pass's object *positions* in that buffer can't change, only which of them it draws. Every
+/// `object.mesh` must already have been validated by the caller (same "already validated above"
+/// precedent as `command::emit_object_draws`'s own `resolve` closure) -- an invalid handle is
+/// never silently dropped here, it panics, because validation is required to run first and
+/// reject the whole frame before this is ever called.
+pub(crate) fn visible_mask(
+    objects: &[Object],
+    view_proj: Mat4,
+    owner: u64,
+    meshes: &[StoredMesh],
+) -> Vec<bool> {
+    let frustum = Frustum::from_view_proj(view_proj);
+    objects
+        .iter()
+        .map(|object| {
+            let stored = mesh::resolve_mesh(object.mesh, owner, meshes)
+                .expect("object handles were validated above, before this point was reached");
+            is_visible(&stored.bounds, object.model, &frustum)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_visible, transform_aabb, transform_sphere, Frustum};
+    use super::{is_visible, transform_aabb, transform_sphere, visible_mask, Frustum};
     use crate::math::{
         look_at, perspective, rotate, to_radians, translate, Mat4, Transform4x4, Vec3, Vector3Ops,
     };
-    use crate::renderer::mesh::LocalBounds;
+    use crate::renderer::buffer::Buffer;
+    use crate::renderer::command::{self, ObjectCommand};
+    use crate::renderer::material::Material;
+    use crate::renderer::mesh::{self, LocalBounds};
+    use crate::renderer::scene::Object;
+    use ash::vk;
+    use ash::vk::Handle;
 
     fn test_frustum() -> Frustum {
         // Eye at (0,0,5) looking at the origin, 90-degree vertical FOV, near 0.1, far 100.
@@ -191,6 +224,150 @@ mod tests {
         );
         let proj = perspective(to_radians(90.0), 1.0, 0.1, 100.0);
         Frustum::from_view_proj(proj * view)
+    }
+
+    fn test_view_proj() -> Mat4 {
+        let view = look_at(
+            &Vec3::new(0.0, 0.0, 5.0),
+            &Vec3::new(0.0, 0.0, 0.0),
+            &Vec3::new(0.0, 1.0, 0.0),
+        );
+        let proj = perspective(to_radians(90.0), 1.0, 0.1, 100.0);
+        proj * view
+    }
+
+    fn stored_mesh_with_bounds(bounds: LocalBounds) -> mesh::StoredMesh {
+        mesh::StoredMesh {
+            vertex_buffer: Buffer::test_fixture(vk::Buffer::from_raw(0x1000)),
+            index_buffer: Buffer::test_fixture(vk::Buffer::from_raw(0x1001)),
+            index_count: 3,
+            bounds,
+        }
+    }
+
+    #[test]
+    fn visible_mask_marks_only_in_frustum_objects_true_in_order() {
+        let owner = crate::renderer::handle::next_owner_id();
+        let meshes = [stored_mesh_with_bounds(LocalBounds::Sphere {
+            center: Vec3::new(0.0, 0.0, 0.0),
+            radius: 0.1,
+        })];
+        let mesh_id = mesh::MeshId::new(owner, 0);
+
+        let near = Object {
+            model: Mat4::IDENTITY,
+            mesh: mesh_id,
+            material: Material::default(),
+        };
+        let far = Object {
+            model: translate(&Vec3::new(1000.0, 0.0, 0.0)),
+            mesh: mesh_id,
+            material: Material::default(),
+        };
+        let objects = [near, far, near]; // visible, culled, visible
+
+        let mask = visible_mask(&objects, test_view_proj(), owner, &meshes);
+        assert_eq!(mask, [true, false, true]);
+    }
+
+    #[test]
+    fn a_culled_object_breaks_a_run_but_consecutive_survivors_still_batch() {
+        // Review Focus: `emit_object_draws` shares one instance buffer between the shadow pass
+        // (always draws every object -- spec 022's non-goals) and the main pass, so a culled
+        // object's buffer slot can't be compacted away. It must break a same-mesh run exactly
+        // like a mesh/texture change would (no single instanced draw can skip an instance in the
+        // middle) -- but two VISIBLE objects that are already consecutive (no culled object
+        // between them) must still batch into one draw, same as without culling.
+        let owner = crate::renderer::handle::next_owner_id();
+        let meshes = [stored_mesh_with_bounds(LocalBounds::Sphere {
+            center: Vec3::new(0.0, 0.0, 0.0),
+            radius: 0.1,
+        })];
+        let mesh_id = mesh::MeshId::new(owner, 0);
+        let near = Object {
+            model: Mat4::IDENTITY,
+            mesh: mesh_id,
+            material: Material::default(),
+        };
+        let far = Object {
+            model: translate(&Vec3::new(1000.0, 0.0, 0.0)),
+            mesh: mesh_id,
+            material: Material::default(),
+        };
+        // near, near (consecutive, same mesh, both visible), far (culled).
+        let objects = [near, near, far];
+        let mask = visible_mask(&objects, test_view_proj(), owner, &meshes);
+        assert_eq!(mask, [true, true, false]);
+
+        let white = vk::DescriptorSet::from_raw(0x10);
+        let mut draw_calls = 0usize;
+        let mut instances = 0usize;
+        command::emit_object_draws(
+            &objects,
+            Some(&mask),
+            owner,
+            &meshes,
+            &[],
+            white,
+            vk::Buffer::null(),
+            |cmd| {
+                if let ObjectCommand::DrawIndexed { instance_count, .. } = cmd {
+                    draw_calls += 1;
+                    instances += instance_count as usize;
+                }
+            },
+        );
+        // One draw call covering both visible instances; the culled third object contributes
+        // nothing.
+        assert_eq!(draw_calls, 1);
+        assert_eq!(instances, 2);
+    }
+
+    #[test]
+    fn a_culled_object_in_the_middle_of_a_run_splits_it_into_two_draws() {
+        // The inverse case: when the culled object sits BETWEEN two surviving same-mesh objects
+        // (not merely at the end), each survivor gets its own draw call, since they're no longer
+        // instance-contiguous in the shared buffer.
+        let owner = crate::renderer::handle::next_owner_id();
+        let meshes = [stored_mesh_with_bounds(LocalBounds::Sphere {
+            center: Vec3::new(0.0, 0.0, 0.0),
+            radius: 0.1,
+        })];
+        let mesh_id = mesh::MeshId::new(owner, 0);
+        let near = Object {
+            model: Mat4::IDENTITY,
+            mesh: mesh_id,
+            material: Material::default(),
+        };
+        let far = Object {
+            model: translate(&Vec3::new(1000.0, 0.0, 0.0)),
+            mesh: mesh_id,
+            material: Material::default(),
+        };
+        let objects = [near, far, near];
+        let mask = visible_mask(&objects, test_view_proj(), owner, &meshes);
+        assert_eq!(mask, [true, false, true]);
+
+        let white = vk::DescriptorSet::from_raw(0x10);
+        let mut draw_calls = 0usize;
+        let mut instances = 0usize;
+        command::emit_object_draws(
+            &objects,
+            Some(&mask),
+            owner,
+            &meshes,
+            &[],
+            white,
+            vk::Buffer::null(),
+            |cmd| {
+                if let ObjectCommand::DrawIndexed { instance_count, .. } = cmd {
+                    draw_calls += 1;
+                    instances += instance_count as usize;
+                }
+            },
+        );
+        assert_eq!(draw_calls, 2);
+        assert_eq!(instances, 2);
     }
 
     #[test]

@@ -143,6 +143,7 @@ impl FrameContext {
         point_lights: &[PointLight],
         instance_buffer: &mut InstanceBuffer,
         objects: &[Object],
+        visible: Option<&[bool]>,
         owner: u64,
         meshes: &[StoredMesh],
         texture_sets: &[vk::DescriptorSet],
@@ -248,6 +249,7 @@ impl FrameContext {
             instance_buffer.buffer(frame),
             image_index,
             objects,
+            visible,
             owner,
             meshes,
             texture_sets,
@@ -332,6 +334,7 @@ impl FrameContext {
         instance_buffer: vk::Buffer,
         image_index: u32,
         objects: &[Object],
+        visible: Option<&[bool]>,
         owner: u64,
         meshes: &[StoredMesh],
         texture_sets: &[vk::DescriptorSet],
@@ -503,6 +506,7 @@ impl FrameContext {
             //    then draw the indexed geometry with that object's firstInstance offset into it.
             emit_object_draws(
                 objects,
+                visible,
                 owner,
                 meshes,
                 texture_sets,
@@ -664,8 +668,12 @@ pub(super) fn record_shadow_pass(
         );
         dev.cmd_set_scissor(cmd, 0, &[area]);
         dev.cmd_set_depth_bias(cmd, config.constant_bias, 0.0, config.slope_bias);
+        // `visible: None` -- the shadow pass always draws the full scene, never the
+        // camera-frustum-filtered subset: the light's frustum differs from the camera's, so an
+        // object outside the camera's view can still cast a visible shadow (spec 022).
         emit_object_draws(
             objects,
+            None,
             owner,
             meshes,
             texture_sets,
@@ -773,8 +781,10 @@ fn shadow_sampling_barrier(image: vk::Image) -> vk::ImageMemoryBarrier<'static> 
 /// than once per object. Each run's draw offsets into it via `first_instance` (the index of the
 /// run's first object in `objects`) and covers `instance_count` consecutive instances. Nothing is
 /// emitted for an empty `objects` — there is nothing to bind or draw.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_object_draws(
     objects: &[Object],
+    visible: Option<&[bool]>,
     owner: u64,
     meshes: &[StoredMesh],
     texture_sets: &[vk::DescriptorSet],
@@ -794,26 +804,35 @@ pub(super) fn emit_object_draws(
             .expect("object handles were validated above, before this point was reached");
         (object.mesh, resolved, set)
     };
+    let is_visible = |index: usize| visible.map(|mask| mask[index]).unwrap_or(true);
 
-    let mut run_start = 0usize;
-    let (mut run_mesh_id, mut run_mesh, mut run_set) = resolve(&objects[0]);
-    for (index, object) in objects.iter().enumerate().skip(1) {
+    // `run` is the currently open run's (mesh id, mesh, descriptor set, start index), or `None`
+    // while scanning past an invisible object with no open run. An invisible object (spec 022)
+    // breaks a run exactly like a mesh/texture change would -- Vulkan's instanced draw can't skip
+    // a single instance in the middle of one call -- closing whatever run was open without
+    // emitting anything for itself. `visible: None` (every caller before spec 022, and the shadow
+    // pass, which always draws the full scene) behaves exactly as before: nothing is ever treated
+    // as invisible.
+    let mut run: Option<(mesh::MeshId, &StoredMesh, vk::DescriptorSet, usize)> = None;
+    for (index, object) in objects.iter().enumerate() {
+        if !is_visible(index) {
+            if let Some((_, mesh, set, start)) = run.take() {
+                emit_run(&mut emit, mesh, set, start, index - start);
+            }
+            continue;
+        }
         let (mesh_id, mesh, set) = resolve(object);
-        if mesh_id != run_mesh_id || set != run_set {
-            emit_run(&mut emit, run_mesh, run_set, run_start, index - run_start);
-            run_start = index;
-            run_mesh_id = mesh_id;
-            run_mesh = mesh;
-            run_set = set;
+        let continues_run = matches!(run, Some((run_mesh_id, _, run_set, _)) if run_mesh_id == mesh_id && run_set == set);
+        if !continues_run {
+            if let Some((_, prev_mesh, prev_set, start)) = run {
+                emit_run(&mut emit, prev_mesh, prev_set, start, index - start);
+            }
+            run = Some((mesh_id, mesh, set, index));
         }
     }
-    emit_run(
-        &mut emit,
-        run_mesh,
-        run_set,
-        run_start,
-        objects.len() - run_start,
-    );
+    if let Some((_, mesh, set, start)) = run {
+        emit_run(&mut emit, mesh, set, start, objects.len() - start);
+    }
 }
 
 /// Emit one run's bind-mesh/bind-texture/draw-indexed sequence: `length` consecutive instances
@@ -995,10 +1014,12 @@ mod tests {
         sets: &[vk::DescriptorSet],
         white: vk::DescriptorSet,
         instance_buffer: vk::Buffer,
+        visible: Option<&[bool]>,
     ) -> Vec<RecordedCommand> {
         let mut commands = Vec::new();
         emit_object_draws(
             objects,
+            visible,
             owner,
             meshes,
             sets,
@@ -1033,9 +1054,16 @@ mod tests {
     #[test]
     fn empty_objects_emit_no_commands() {
         let owner = crate::renderer::handle::next_owner_id();
-        assert!(
-            record_objects(&[], owner, &[], &[set(0xA0)], set(0x10), instances(0xC0)).is_empty()
-        );
+        assert!(record_objects(
+            &[],
+            owner,
+            &[],
+            &[set(0xA0)],
+            set(0x10),
+            instances(0xC0),
+            None
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1097,7 +1125,15 @@ mod tests {
         ];
         let instance_buffer = instances(0xD0);
         assert_eq!(
-            record_objects(&objects, owner, &meshes, &sets, white, instance_buffer),
+            record_objects(
+                &objects,
+                owner,
+                &meshes,
+                &sets,
+                white,
+                instance_buffer,
+                None
+            ),
             vec![
                 RecordedCommand::InstanceBuffer(instance_buffer),
                 RecordedCommand::Mesh(
@@ -1162,7 +1198,7 @@ mod tests {
         let objects = objects_sharing(mesh_a, None, 1);
         let instance_buffer = instances(0xD0);
         assert_eq!(
-            record_objects(&objects, owner, &meshes, &[], white, instance_buffer),
+            record_objects(&objects, owner, &meshes, &[], white, instance_buffer, None),
             vec![
                 RecordedCommand::InstanceBuffer(instance_buffer),
                 RecordedCommand::Mesh(
@@ -1190,7 +1226,7 @@ mod tests {
         // Exactly one bind-mesh/bind-texture/draw sequence, with instance_count == objects.len(),
         // not one per object.
         assert_eq!(
-            record_objects(&objects, owner, &meshes, &[], white, instance_buffer),
+            record_objects(&objects, owner, &meshes, &[], white, instance_buffer, None),
             vec![
                 RecordedCommand::InstanceBuffer(instance_buffer),
                 RecordedCommand::Mesh(
@@ -1237,7 +1273,7 @@ mod tests {
         ];
         let instance_buffer = instances(0xD0);
         assert_eq!(
-            record_objects(&objects, owner, &meshes, &[], white, instance_buffer),
+            record_objects(&objects, owner, &meshes, &[], white, instance_buffer, None),
             vec![
                 RecordedCommand::InstanceBuffer(instance_buffer),
                 RecordedCommand::Mesh(
@@ -1288,7 +1324,7 @@ mod tests {
             .collect();
         let instance_buffer = instances(0xD0);
         assert_eq!(
-            record_objects(&objects, owner, &meshes, &[], white, instance_buffer),
+            record_objects(&objects, owner, &meshes, &[], white, instance_buffer, None),
             vec![
                 RecordedCommand::InstanceBuffer(instance_buffer),
                 RecordedCommand::Mesh(
@@ -1356,7 +1392,7 @@ mod tests {
             .collect();
         let instance_buffer = instances(0xD0);
         assert_eq!(
-            record_objects(&objects, owner, &meshes, &[], white, instance_buffer),
+            record_objects(&objects, owner, &meshes, &[], white, instance_buffer, None),
             vec![
                 RecordedCommand::InstanceBuffer(instance_buffer),
                 // Run 1: objects[0..2), mesh A, length 2, first_instance 0.
@@ -1428,7 +1464,15 @@ mod tests {
         ];
         let instance_buffer = instances(0xD0);
         assert_eq!(
-            record_objects(&objects, owner, &meshes, &sets, white, instance_buffer),
+            record_objects(
+                &objects,
+                owner,
+                &meshes,
+                &sets,
+                white,
+                instance_buffer,
+                None
+            ),
             vec![
                 RecordedCommand::InstanceBuffer(instance_buffer),
                 RecordedCommand::Mesh(
@@ -1463,7 +1507,15 @@ mod tests {
             },
         ];
         assert_eq!(
-            record_objects(&objects, owner, &meshes, &sets, white, instance_buffer),
+            record_objects(
+                &objects,
+                owner,
+                &meshes,
+                &sets,
+                white,
+                instance_buffer,
+                None
+            ),
             vec![
                 RecordedCommand::InstanceBuffer(instance_buffer),
                 RecordedCommand::Mesh(

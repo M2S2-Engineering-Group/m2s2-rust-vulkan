@@ -150,6 +150,8 @@ pub struct VulkanRenderer {
     scene_draw_calls: usize,
     submitted_indices: u64,
     scene_instances: usize,
+    visible_objects: usize,
+    culled_objects: usize,
 }
 
 impl VulkanRenderer {
@@ -345,6 +347,8 @@ impl VulkanRenderer {
             scene_draw_calls: 0,
             submitted_indices: 0,
             scene_instances: 0,
+            visible_objects: 0,
+            culled_objects: 0,
         })
     }
 
@@ -610,6 +614,20 @@ impl VulkanRenderer {
                 self.depth.as_ref().unwrap().format(),
             )?);
         }
+        // Compute which objects' bounding volume lies inside the camera's frustum (spec 022).
+        // Handle validation above already ran on the full `objects` list -- an invalid handle on
+        // an off-screen object still rejects the whole frame regardless of visibility. `objects`
+        // itself is passed to `draw_frame` unchanged, below: the mask only affects the main scene
+        // pass's draw emission (and the instance-buffer layout is unaffected either way), not
+        // which objects are written into the instance buffer or recorded for the shadow pass --
+        // the shadow pass always draws every object, since the light's frustum differs from the
+        // camera's and an object outside the camera's view can still cast a visible shadow.
+        let visible_mask = culling::visible_mask(
+            objects,
+            camera.proj * camera.view,
+            self.owner_id,
+            &self.meshes,
+        );
         let camera_uniforms = uniform::CameraUniforms::from(&camera);
         let outcome = self.frame_context.draw_frame(
             &self.device,
@@ -623,6 +641,7 @@ impl VulkanRenderer {
             &self.point_lights,
             self.instance_buffer.as_mut().unwrap(),
             objects,
+            Some(visible_mask.as_slice()),
             self.owner_id,
             &self.meshes,
             &self.texture_sets,
@@ -654,6 +673,7 @@ impl VulkanRenderer {
             let mut instances = 0usize;
             command::emit_object_draws(
                 objects,
+                Some(visible_mask.as_slice()),
                 self.owner_id,
                 &self.meshes,
                 &self.texture_sets,
@@ -677,6 +697,8 @@ impl VulkanRenderer {
             self.scene_draw_calls = draw_calls;
             self.submitted_indices = indices;
             self.scene_instances = instances;
+            self.visible_objects = visible_mask.iter().filter(|visible| **visible).count();
+            self.culled_objects = visible_mask.len() - self.visible_objects;
         }
         match outcome {
             command::FrameOutcome::Rendered => {}
