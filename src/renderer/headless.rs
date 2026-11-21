@@ -2223,6 +2223,39 @@ mod tests {
         assert_eq!(renderer.validation_error_count(), 0);
     }
 
+    #[test]
+    #[ignore = "needs a real Vulkan driver"]
+    fn frustum_culling_drops_only_the_out_of_view_object_and_matches_its_absence_in_pixels() {
+        // A pixel-comparison golden cannot prove culling ran: a culled object and one the GPU
+        // rasterizer clips for being outside the frustum produce identical pixels either way (see
+        // spec 022's Test plan). The provable signal is `visible_objects()`/`culled_objects()`
+        // instead.
+        let mut renderer = HeadlessRenderer::new_empty(MULTI_MESH_EXTENT).unwrap();
+        let (vertices, indices) = lit_untextured_cube();
+        let mesh = renderer.create_mesh(&vertices, &indices).unwrap();
+        let camera = mesh_scenario_camera();
+        let light = DirectionalLight::default();
+
+        let in_view = mesh_object(mesh, 0.0);
+        let far_away = mesh_object(mesh, 1000.0);
+
+        let with_far_object = renderer
+            .render_frame(&[in_view, far_away], camera, &light, &[])
+            .unwrap();
+        assert_eq!(renderer.visible_objects(), 1);
+        assert_eq!(renderer.culled_objects(), 1);
+        assert_eq!(renderer.scene_instances(), 1);
+
+        let without_far_object = renderer
+            .render_frame(&[in_view], camera, &light, &[])
+            .unwrap();
+        assert_eq!(
+            with_far_object, without_far_object,
+            "a culled object must contribute nothing -- identical to it never having been submitted"
+        );
+        assert_eq!(renderer.validation_error_count(), 0);
+    }
+
     // --- Spec 014 (texture mipmaps): create_texture_with_options ownership/failure-path tests ---
 
     #[test]
