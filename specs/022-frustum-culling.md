@@ -81,9 +81,9 @@ line gains a trailing segment, e.g. `| 31/42 objects (11 culled)`.
 
 ## Vulkan objects
 
-None. This is a pure CPU pre-filter: no new `Vk*` object, descriptor, or pipeline state. The existing
-instance buffer, batching pass, and draw submission in `command.rs` are unchanged except that they now
-receive a shorter, still-contiguous object list.
+None. This is a pure CPU pre-filter: no new `Vk*` object, descriptor, or pipeline state, and no change
+to the instance buffer's size or write pattern (see Interactions below for why that constraint shaped
+the actual integration more than a first read of "filter the object list" suggests).
 
 ## Interactions
 
@@ -102,13 +102,23 @@ receive a shorter, still-contiguous object list.
 - **`mod.rs`'s `render_objects_with_text`**: handle validation (`resolve_mesh`, `resolve_texture_set`,
   `validate_material`) still runs over the **full**, unfiltered object list first, unchanged — an
   invalid handle on an off-screen object must still reject the whole frame, exactly as spec 015
-  established, regardless of visibility. Culling is a second, separate pass applied only after
-  validation succeeds: it filters the validated object list down to the subset whose world-space
-  bounding volume intersects the frustum built from `camera`, preserving input order (so spec 016's
-  "contiguous-only, no reordering" batching rule still applies to the filtered list — culling can only
-  shorten a contiguous run, never reorder it). The filtered list, not the original, is what's passed
-  to `frame_context.draw_frame` and to the post-frame `emit_object_draws` re-walk that derives
-  `scene_draw_calls`/`submitted_indices`/`scene_instances`.
+  established, regardless of visibility. **Not** a filtered/compacted object list (an earlier draft of
+  this spec assumed that; implementation found it unworkable — see below): `culling::visible_mask`
+  computes a same-length `Vec<bool>` instead, and `objects` itself is passed to
+  `frame_context.draw_frame` unchanged. The reason is `command.rs`'s `record`: it writes ONE
+  `InstanceData` per object into the per-frame instance buffer, in `objects`' original order, and BOTH
+  `record_shadow_pass` and the main pass's `emit_object_draws` index into that same buffer by position.
+  A compacted main-pass-only list would desync from the buffer's actual layout unless the buffer held
+  two different layouts at once (doubling its capacity — exactly the "new Vulkan object/pipeline state"
+  this spec's Non-Goals rule out). Keeping `objects` unchanged and threading the mask through instead
+  avoids that entirely. `emit_object_draws` gained an `Option<&[bool]>` parameter: `None` reproduces
+  every pre-existing caller's behavior exactly (shadow pass, and every test from before this spec); a
+  culled object (mask `false`) breaks a same-mesh/same-texture batching run exactly like a mesh/texture
+  change would, since one instanced draw call cannot skip a single instance in the middle — so a culled
+  object *between* two otherwise-batchable survivors costs one extra draw call (a missed optimization,
+  never a correctness bug), while consecutive survivors with no culled object between them still batch
+  into one draw, same as without culling. The filtered-list/compaction framing in this spec's original
+  Public API and Test plan sections is superseded by this mask-based design; see Outcome.
 - **`diagnostics.rs`**: `visible_objects`/`culled_objects` are populated from the same filtering pass
   (visible = filtered list length, culled = original length minus that), threaded through `stats()`
   the same way `scene_draw_calls` etc. already are.
