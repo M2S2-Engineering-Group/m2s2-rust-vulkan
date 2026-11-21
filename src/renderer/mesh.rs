@@ -24,7 +24,7 @@ pub enum BoundingVolume {
 
 /// A mesh's local-space bounding volume, computed once at upload time from its vertex positions
 /// per the caller's `BoundingVolume` choice. Transformed into world space per-object, per-frame,
-/// by `culling::filter_visible`.
+/// by `culling::visible_mask`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum LocalBounds {
     Sphere { center: Vec3, radius: f32 },
@@ -138,9 +138,6 @@ pub(crate) struct StoredMesh {
     pub(super) vertex_buffer: Buffer,
     pub(super) index_buffer: Buffer,
     pub(super) index_count: u32,
-    // `#[allow(dead_code)]`: not read until spec 022's Task 4 wires frustum culling into the
-    // render path -- same ahead-of-first-caller convention this crate already uses elsewhere.
-    #[allow(dead_code)]
     pub(super) bounds: LocalBounds,
 }
 

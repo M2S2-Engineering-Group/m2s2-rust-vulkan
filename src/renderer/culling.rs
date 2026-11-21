@@ -1,8 +1,5 @@
 //! Pure-math frustum culling: no Vulkan calls, unit-testable without a GPU (see
 //! `device.rs`/`swapchain.rs` for the same rationale). See spec 022.
-//! `#[allow(dead_code)]`: not wired into the render path until spec 022's Task 4 -- same
-//! ahead-of-first-caller convention `headless.rs` already uses for `create_texture`.
-#![allow(dead_code)]
 use super::mesh::{self, LocalBounds, StoredMesh};
 use super::scene::Object;
 use crate::math::{Mat4, Vec3, Vector3Ops};
@@ -107,15 +104,19 @@ impl Frustum {
 }
 
 /// Transform a local-space sphere into world space by `model`: `center` moves as a point;
-/// `radius` scales by the largest of `model`'s 3 basis-column lengths (the largest axis scale),
-/// which is conservative under non-uniform scale -- it can only overestimate the true extent
-/// along the other axes, never underestimate it (a false cull).
+/// `radius` scales by the Frobenius norm of `model`'s upper-left 3x3 (`sqrt` of the sum of every
+/// entry squared). The Frobenius norm is always `>=` the matrix's largest singular value (the
+/// true maximum stretch any unit vector can receive), so this is conservative for *any* 3x3, not
+/// just the orthogonal-column case (rotation composed with scale) -- a sheared matrix (e.g.
+/// `rotate * scale * rotate` in an order that doesn't keep the columns orthogonal) would make the
+/// cheaper "largest column length" bound fall slightly short of the true stretch, a real false
+/// cull. The looser Frobenius bound costs a little culling tightness, never correctness.
 fn transform_sphere(center: Vec3, radius: f32, model: Mat4) -> (Vec3, f32) {
     let get = |r: usize, c: usize| model.get(r, c).expect("4x4 matrix has every entry");
-    let column_length = |c: usize| Vec3::new(get(0, c), get(1, c), get(2, c)).length();
-    let scale = [column_length(0), column_length(1), column_length(2)]
-        .into_iter()
-        .fold(0.0f32, f32::max);
+    let scale = (0..3)
+        .flat_map(|r| (0..3).map(move |c| get(r, c) * get(r, c)))
+        .sum::<f32>()
+        .sqrt();
     let world_center = Vec3::new(
         get(0, 0) * center.x() + get(0, 1) * center.y() + get(0, 2) * center.z() + get(0, 3),
         get(1, 0) * center.x() + get(1, 1) * center.y() + get(1, 2) * center.z() + get(1, 3),
@@ -436,6 +437,21 @@ mod tests {
             * Mat4::scale(Vec3::new(1.0, 1.0, 3.0));
         let (_, radius) = transform_sphere(Vec3::new(0.0, 0.0, 0.0), 1.0, model);
         assert!(radius >= 3.0 - 1e-4);
+    }
+
+    #[test]
+    fn transform_sphere_is_conservative_under_shear_not_just_trs() {
+        // A sheared matrix (non-orthogonal columns) is reachable by any caller composing
+        // rotate*scale*rotate in a different order than this engine's own TRS helpers happen to
+        // produce. Column-length scaling (sufficient for TRS, where columns stay orthogonal)
+        // underestimates the true max stretch here: the largest column is length
+        // sqrt(10^2+1) ~= 10.0499, but the matrix's true largest singular value is ~10.0990 (hand-
+        // verified via the 2x2 block's characteristic equation) -- a radius of 10.0499 would be a
+        // false cull for a sphere sitting right at that stretch direction's edge of the frustum.
+        let mut model = Mat4::IDENTITY;
+        model.set(0, 1, 10.0);
+        let (_, radius) = transform_sphere(Vec3::new(0.0, 0.0, 0.0), 1.0, model);
+        assert!(radius >= 10.099_02 - 1e-4);
     }
 
     #[test]
