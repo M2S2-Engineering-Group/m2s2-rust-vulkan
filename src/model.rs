@@ -3,7 +3,7 @@
 use crate::error::{Result, VulkanError};
 use crate::math::{Mat4, Vec2, Vec3};
 use crate::{Index, Vertex};
-use gltf::{image::Source, Gltf, Image, Mesh, Node};
+use gltf::{image::Source, Gltf, Image, Mesh, Node, Primitive};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -74,7 +74,7 @@ fn visit_node(
     let world = parent_world * node_local_matrix(node);
 
     if let Some(mesh) = node.mesh() {
-        meshes.push(load_mesh(&mesh, world, ctx)?);
+        meshes.extend(load_mesh(&mesh, world, ctx)?);
     }
 
     for child in node.children() {
@@ -99,17 +99,27 @@ fn node_local_matrix(node: &Node) -> Mat4 {
     ])
 }
 
-fn load_mesh(mesh: &Mesh, world_transform: Mat4, ctx: &mut LoadContext) -> Result<LoadedMesh> {
-    let mut primitives = mesh.primitives();
-    let primitive = primitives
-        .next()
-        .ok_or_else(|| VulkanError::Other("mesh has no primitives".to_string()))?;
-    if primitives.next().is_some() {
-        return Err(VulkanError::Other(
-            "mesh has more than one primitive; only exactly one is supported".to_string(),
-        ));
+/// One `LoadedMesh` per primitive (spec 023's multi-primitive relaxation): a mesh with several
+/// differently-materialed primitives (e.g. a model's body painted in distinct sub-part colors) is
+/// no longer collapsed or rejected — each primitive keeps its own geometry/material, all sharing
+/// the node's `world_transform`. The pre-existing "mesh has no primitives" guard is checked first,
+/// independent of the per-primitive loop, so an empty `primitives` array still fails loudly instead
+/// of silently producing an empty `Vec` (spec 023's round-2 security objection).
+fn load_mesh(mesh: &Mesh, world_transform: Mat4, ctx: &mut LoadContext) -> Result<Vec<LoadedMesh>> {
+    let mut primitives = mesh.primitives().peekable();
+    if primitives.peek().is_none() {
+        return Err(VulkanError::Other("mesh has no primitives".to_string()));
     }
+    primitives
+        .map(|primitive| load_primitive(&primitive, world_transform, ctx))
+        .collect()
+}
 
+fn load_primitive(
+    primitive: &Primitive,
+    world_transform: Mat4,
+    ctx: &mut LoadContext,
+) -> Result<LoadedMesh> {
     let reader = primitive.reader(|_buffer| Some(ctx.blob));
 
     let positions: Vec<[f32; 3]> = reader
@@ -120,11 +130,24 @@ fn load_mesh(mesh: &Mesh, world_transform: Mat4, ctx: &mut LoadContext) -> Resul
         .read_normals()
         .ok_or_else(|| VulkanError::Other("primitive is missing NORMAL".to_string()))?
         .collect();
-    let uvs: Vec<[f32; 2]> = reader
-        .read_tex_coords(0)
-        .ok_or_else(|| VulkanError::Other("primitive is missing TEXCOORD_0".to_string()))?
-        .into_f32()
-        .collect();
+    // A primitive with no base_color_texture has nothing to sample UVs against, so a missing
+    // TEXCOORD_0 is safe to default to (0,0) for every vertex; a textured primitive still hard-
+    // errors, since defaulting there would silently sample one texel for the whole mesh instead of
+    // failing loudly (see spec 023's security review).
+    let has_base_color_texture = primitive
+        .material()
+        .pbr_metallic_roughness()
+        .base_color_texture()
+        .is_some();
+    let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+        Some(tex_coords) => tex_coords.into_f32().collect(),
+        None if has_base_color_texture => {
+            return Err(VulkanError::Other(
+                "primitive is missing TEXCOORD_0".to_string(),
+            ));
+        }
+        None => vec![[0.0, 0.0]; positions.len()],
+    };
 
     if positions.len() != normals.len() || positions.len() != uvs.len() {
         return Err(VulkanError::Other(
@@ -747,18 +770,108 @@ mod tests {
     }
 
     #[test]
-    fn multi_primitive_mesh_is_rejected() {
+    fn multi_primitive_mesh_yields_one_loaded_mesh_per_primitive() {
+        // Two primitives on one mesh, sharing the same geometry accessors but each with its own
+        // material/baseColorFactor — spec 023's multi-primitive relaxation: no longer rejected,
+        // each primitive becomes its own LoadedMesh, all sharing the node's world_transform, in
+        // primitive-array order.
         let (bin, accessors, buffer_views) = shared_triangle_geometry();
         let bin_len = bin.len();
-        let primitive =
-            json!({ "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }, "indices": 3 });
+
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scenes": [ { "nodes": [0] } ],
+            "scene": 0,
+            "nodes": [ { "mesh": 0, "translation": [1.0, 2.0, 3.0] } ],
+            "meshes": [ {
+                "primitives": [
+                    {
+                        "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                        "indices": 3,
+                        "material": 0
+                    },
+                    {
+                        "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                        "indices": 3,
+                        "material": 1
+                    }
+                ]
+            } ],
+            "materials": [
+                { "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.0, 0.0, 1.0] } },
+                { "pbrMetallicRoughness": { "baseColorFactor": [0.0, 1.0, 0.0, 1.0] } }
+            ],
+            "accessors": accessors,
+            "bufferViews": buffer_views,
+            "buffers": [ { "byteLength": bin_len } ]
+        });
+
+        let glb = glb_fixture(doc, &bin);
+        let path = write_glb_to_tempfile(&glb);
+        let model = super::load_gltf(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(model.meshes.len(), 2);
+        assert_eq!(model.meshes[0].base_color_factor, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(model.meshes[1].base_color_factor, Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(
+            model.meshes[0].world_transform,
+            model.meshes[1].world_transform
+        );
+        assert_eq!(
+            (
+                model.meshes[0].world_transform.get(0, 3).unwrap(),
+                model.meshes[0].world_transform.get(1, 3).unwrap(),
+                model.meshes[0].world_transform.get(2, 3).unwrap(),
+            ),
+            (1.0, 2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn single_primitive_mesh_still_produces_exactly_one_loaded_mesh() {
+        // Regression-proof the multi-primitive refactor: the pre-existing, overwhelmingly common
+        // single-primitive case must still yield exactly one LoadedMesh, unchanged.
+        let (bin, accessors, buffer_views) = shared_triangle_geometry();
+        let bin_len = bin.len();
 
         let doc = json!({
             "asset": { "version": "2.0" },
             "scenes": [ { "nodes": [0] } ],
             "scene": 0,
             "nodes": [ { "mesh": 0 } ],
-            "meshes": [ { "primitives": [primitive.clone(), primitive] } ],
+            "meshes": [ {
+                "primitives": [
+                    { "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }, "indices": 3 }
+                ]
+            } ],
+            "accessors": accessors,
+            "bufferViews": buffer_views,
+            "buffers": [ { "byteLength": bin_len } ]
+        });
+
+        let glb = glb_fixture(doc, &bin);
+        let path = write_glb_to_tempfile(&glb);
+        let model = super::load_gltf(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(model.meshes.len(), 1);
+    }
+
+    #[test]
+    fn empty_primitives_array_is_still_rejected() {
+        // Round-2 security objection: the "mesh has no primitives" guard must survive the
+        // multi-primitive refactor — an empty primitives array must not silently become a
+        // zero-length Vec<LoadedMesh> that lets load_gltf return Ok with missing geometry.
+        let (bin, accessors, buffer_views) = shared_triangle_geometry();
+        let bin_len = bin.len();
+
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scenes": [ { "nodes": [0] } ],
+            "scene": 0,
+            "nodes": [ { "mesh": 0 } ],
+            "meshes": [ { "primitives": [] } ],
             "accessors": accessors,
             "bufferViews": buffer_views,
             "buffers": [ { "byteLength": bin_len } ]
@@ -771,7 +884,7 @@ mod tests {
 
         let err = result.err().unwrap().to_string();
         assert!(
-            err.contains("more than one primitive"),
+            err.contains("mesh has no primitives"),
             "unexpected error: {err}"
         );
     }
@@ -804,7 +917,10 @@ mod tests {
     }
 
     #[test]
-    fn primitive_missing_texcoord_is_rejected() {
+    fn primitive_missing_texcoord_without_texture_defaults_uv_to_zero() {
+        // No "materials"/"textures" at all, so the primitive resolves no base_color_texture —
+        // the texture-less branch of the spec 023 fix should default every UV to (0,0) rather
+        // than erroring, since there's no sampler that a wrong UV could corrupt.
         let (bin, accessors, buffer_views) = shared_triangle_geometry();
         let bin_len = bin.len();
 
@@ -819,6 +935,58 @@ mod tests {
             "accessors": accessors,
             "bufferViews": buffer_views,
             "buffers": [ { "byteLength": bin_len } ]
+        });
+
+        let glb = glb_fixture(doc, &bin);
+        let path = write_glb_to_tempfile(&glb);
+        let model = super::load_gltf(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(model.meshes[0].vertices.len(), 3);
+        assert!(model.meshes[0]
+            .vertices
+            .iter()
+            .all(|v| v.uv == crate::math::Vec2::new(0.0, 0.0)));
+    }
+
+    #[test]
+    fn primitive_missing_texcoord_with_texture_is_still_rejected() {
+        // Same missing-TEXCOORD_0 primitive as above, but this time its material resolves a real
+        // base_color_texture — the spec 023 security review's required carve-out: a textured
+        // primitive without UVs must still hard-error, not silently default to (0,0).
+        let (mut bin, accessors, buffer_views) = shared_triangle_geometry();
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let image_offset = bin.len();
+        let png_bytes = tiny_png();
+        let image_len = png_bytes.len();
+        bin.extend_from_slice(&png_bytes);
+
+        let mut buffer_views = buffer_views;
+        buffer_views
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "buffer": 0, "byteOffset": image_offset, "byteLength": image_len }));
+
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scenes": [ { "nodes": [0] } ],
+            "scene": 0,
+            "nodes": [ { "mesh": 0 } ],
+            "meshes": [ {
+                "primitives": [
+                    { "attributes": { "POSITION": 0, "NORMAL": 1 }, "indices": 3, "material": 0 }
+                ]
+            } ],
+            "materials": [ {
+                "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
+            } ],
+            "textures": [ { "source": 0 } ],
+            "images": [ { "bufferView": 4, "mimeType": "image/png" } ],
+            "accessors": accessors,
+            "bufferViews": buffer_views,
+            "buffers": [ { "byteLength": bin.len() } ]
         });
 
         let glb = glb_fixture(doc, &bin);
