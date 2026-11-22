@@ -1,0 +1,4 @@
+Model: "Tank"
+Author: Quaternius
+License: CC0 1.0 Universal (Public Domain)
+Source: https://poly.pizza/m/jWS1CLA0RO
