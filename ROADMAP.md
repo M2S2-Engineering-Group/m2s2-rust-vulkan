@@ -105,8 +105,10 @@ management their own way).
 - [x] **Material system**: `Material { texture, base_color, specular }` on `Object`; glTF's
       `baseColorFactor` now surfaces through `LoadedMesh` — [spec 021](specs/021-material-system.md).
       Metallic/roughness/emissive/normal maps/alpha remain a future PBR-materials spec.
-- [ ] **Scene graph**: hierarchical transforms — likely belongs to the *caller*, not this library, given the
-      no-ownership architecture; decide explicitly and document it rather than let it default
+- [x] **Scene graph**: decided and documented — hierarchical transforms are the *caller's*
+      responsibility, not this library's; the existing flat `Object`/`render_objects_with_text` API
+      needed no change. Proven by `examples/tank.rs`'s chassis→turret→barrel hierarchy — [spec
+      023](specs/023-scene-graph-ownership.md)
 - [x] **Frustum culling**: basic visibility culling before draw submission — per-mesh
       `BoundingVolume` (sphere/AABB) choice, camera-frustum test applied before the main pass's
       draw submission; the shadow pass always renders the full scene — [spec 022](specs/022-frustum-culling.md).
