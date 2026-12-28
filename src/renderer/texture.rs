@@ -170,6 +170,27 @@ fn select_mip_policy_for(
     )
 }
 
+/// Largest width or height `create_texture`/`create_texture_with_options` will accept, checked
+/// before any pixel-buffer or GPU work proceeds. Found while auditing a downstream consumer's own
+/// PNG-decode path (which carried an equivalent guard before calling this crate) -- not a bug
+/// report against any specific asset; this crate's own `examples/model.rs`/`examples/tank.rs` had
+/// no such ceiling at all before this.
+pub const MAX_TEXTURE_DIMENSION: u32 = 8192;
+
+/// Rejects a texture whose declared `width` or `height` exceeds `MAX_TEXTURE_DIMENSION`, before
+/// any pixel-buffer allocation or GPU work. Pulled out of `StoredTexture::new` as its own pure,
+/// non-Vulkan-calling function so it's unit-testable without a device (this crate's CI runner has
+/// no GPU -- see `CLAUDE.md`'s Quality gates).
+fn validate_texture_dimensions(width: u32, height: u32) -> Result<()> {
+    if width > MAX_TEXTURE_DIMENSION || height > MAX_TEXTURE_DIMENSION {
+        return Err(VulkanError::ValidationError(format!(
+            "texture dimensions {width}x{height} exceed the {max}x{max} limit",
+            max = MAX_TEXTURE_DIMENSION
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) struct StoredTexture {
     image: SampledImage,
     pool: vk::DescriptorPool,
@@ -188,6 +209,7 @@ impl StoredTexture {
         height: u32,
         options: TextureOptions,
     ) -> Result<Self> {
+        validate_texture_dimensions(width, height)?;
         let policy = select_mip_policy_for(instance, device, width, height, options)?;
         // SampledImage::new_rgba8_srgb validates and rolls back its own partial resources on error.
         let image = SampledImage::new_rgba8_srgb(
@@ -323,6 +345,24 @@ mod tests {
     #[test]
     fn texture_options_default_is_disabled() {
         assert_eq!(TextureOptions::default().mipmaps, Mipmaps::Disabled);
+    }
+
+    #[test]
+    fn validate_texture_dimensions_accepts_an_in_limit_texture() {
+        assert!(validate_texture_dimensions(2, 2).is_ok());
+    }
+
+    #[test]
+    fn validate_texture_dimensions_rejects_a_texture_past_the_dimension_limit() {
+        assert!(matches!(
+            validate_texture_dimensions(MAX_TEXTURE_DIMENSION + 1, 1),
+            Err(VulkanError::ValidationError(_))
+        ));
+    }
+
+    #[test]
+    fn validate_texture_dimensions_accepts_a_texture_exactly_at_the_dimension_limit() {
+        assert!(validate_texture_dimensions(MAX_TEXTURE_DIMENSION, 1).is_ok());
     }
 
     #[test]
