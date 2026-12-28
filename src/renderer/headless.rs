@@ -242,6 +242,9 @@ pub(crate) struct HeadlessRenderer {
     light: Option<Light>,
     instance_buffer: Option<InstanceBuffer>,
     pipeline: ManuallyDrop<GraphicsPipeline>,
+    // Spec 026: the transparent sibling of `pipeline`, built/destroyed/rebuilt in lockstep with it
+    // (mirrors `VulkanRenderer::transparent_pipeline` in `mod.rs`).
+    transparent_pipeline: ManuallyDrop<GraphicsPipeline>,
     target: Option<OffscreenTarget>,
     text: Option<TextRenderer>,
     text_vertices: Vec<TextVertex>,
@@ -336,11 +339,21 @@ impl HeadlessRenderer {
                     light.as_ref().unwrap().descriptor_set_layout(),
                 ],
             )?;
+            let transparent_pipeline = GraphicsPipeline::new_transparent(
+                &device,
+                target.as_ref().unwrap().format(),
+                depth.as_ref().unwrap().format(),
+                &[
+                    uniforms.as_ref().unwrap().descriptor_set_layout(),
+                    layout,
+                    light.as_ref().unwrap().descriptor_set_layout(),
+                ],
+            )?;
 
-            Ok(pipeline)
+            Ok((pipeline, transparent_pipeline))
         })();
-        let pipeline = match resources {
-            Ok(pipeline) => pipeline,
+        let (pipeline, transparent_pipeline) = match resources {
+            Ok(resources) => resources,
             Err(error) => {
                 if let Some(resource) = target.take() {
                     resource.destroy(&device, &mut allocator);
@@ -382,6 +395,7 @@ impl HeadlessRenderer {
             light,
             instance_buffer,
             pipeline: ManuallyDrop::new(pipeline),
+            transparent_pipeline: ManuallyDrop::new(transparent_pipeline),
             target,
             text: None,
             text_vertices: Vec::new(),
@@ -433,6 +447,10 @@ impl HeadlessRenderer {
         drop(ManuallyDrop::into_inner(std::mem::replace(
             &mut self.pipeline,
             ManuallyDrop::new(replacement.scene_pipeline),
+        )));
+        drop(ManuallyDrop::into_inner(std::mem::replace(
+            &mut self.transparent_pipeline,
+            ManuallyDrop::new(replacement.transparent_scene_pipeline),
         )));
         drop(std::mem::replace(
             &mut self.shadow_pipeline,
@@ -538,6 +556,7 @@ impl HeadlessRenderer {
                     object.material.base_color,
                     object.material.specular.color,
                     object.material.specular.shininess,
+                    object.material.emissive,
                 ))
             })
             .collect();
@@ -592,6 +611,13 @@ impl HeadlessRenderer {
                 vk::PipelineStageFlags::TOP_OF_PIPE,
             )
         };
+
+        // Spec 026: split by `Object::transparent` into two masked passes over the same
+        // `emit_object_draws`, mirroring `command::record`'s equivalent main-pass split. Computed
+        // once, outside the recording block below, so the post-submission diagnostics re-walk
+        // further down can reuse the same two masks.
+        let (opaque_mask, transparent_mask) =
+            command::opaque_and_transparent_masks(objects, Some(visible_mask.as_slice()));
 
         unsafe {
             dev.begin_command_buffer(
@@ -762,7 +788,7 @@ impl HeadlessRenderer {
                 .buffer(0);
             command::emit_object_draws(
                 objects,
-                Some(visible_mask.as_slice()),
+                Some(&opaque_mask),
                 self.owner,
                 &self.meshes,
                 &self.texture_sets,
@@ -780,6 +806,56 @@ impl HeadlessRenderer {
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
                         pipeline_layout,
+                        1,
+                        &[set],
+                        &[],
+                    ),
+                    ObjectCommand::DrawIndexed {
+                        index_count,
+                        instance_count,
+                        first_instance,
+                    } => {
+                        dev.cmd_draw_indexed(
+                            cmd,
+                            index_count,
+                            instance_count,
+                            0,
+                            0,
+                            first_instance,
+                        );
+                    }
+                },
+            );
+            // Pipeline layouts are Vulkan-compatible between the opaque/transparent variants (same
+            // set layouts and push-constant ranges), so rebinding here needs no re-bind of set
+            // 0/2/(3) -- only the per-draw-run set 1 (texture) below, same as above.
+            let transparent_pipeline_handle = self.transparent_pipeline.pipeline;
+            let transparent_pipeline_layout = self.transparent_pipeline.pipeline_layout;
+            dev.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                transparent_pipeline_handle,
+            );
+            command::emit_object_draws(
+                objects,
+                Some(&transparent_mask),
+                self.owner,
+                &self.meshes,
+                &self.texture_sets,
+                white_set,
+                instance_buffer_handle,
+                |command| match command {
+                    ObjectCommand::BindInstanceBuffer(buffer) => {
+                        dev.cmd_bind_vertex_buffers(cmd, 1, &[buffer], &[0]);
+                    }
+                    ObjectCommand::BindMesh(vertex_buffer, index_buffer) => {
+                        dev.cmd_bind_vertex_buffers(cmd, 0, &[vertex_buffer], &[0]);
+                        dev.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT16);
+                    }
+                    ObjectCommand::BindTexture(set) => dev.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        transparent_pipeline_layout,
                         1,
                         &[set],
                         &[],
@@ -919,21 +995,26 @@ impl HeadlessRenderer {
             .as_ref()
             .expect("white texture present outside teardown")
             .set;
-        command::emit_object_draws(
-            objects,
-            Some(visible_mask.as_slice()),
-            self.owner,
-            &self.meshes,
-            &self.texture_sets,
-            white_set,
-            vk::Buffer::null(),
-            |command| {
-                if let ObjectCommand::DrawIndexed { instance_count, .. } = command {
-                    draw_calls += 1;
-                    instances += instance_count as usize;
-                }
-            },
-        );
+        // Spec 026: re-walk both the opaque and transparent passes `command::record` actually
+        // records (above), not just one combined pass, so these counters stay accurate once some
+        // objects are transparent.
+        for mask in [&opaque_mask, &transparent_mask] {
+            command::emit_object_draws(
+                objects,
+                Some(mask),
+                self.owner,
+                &self.meshes,
+                &self.texture_sets,
+                white_set,
+                vk::Buffer::null(),
+                |command| {
+                    if let ObjectCommand::DrawIndexed { instance_count, .. } = command {
+                        draw_calls += 1;
+                        instances += instance_count as usize;
+                    }
+                },
+            );
+        }
         self.scene_draw_calls = draw_calls;
         self.scene_instances = instances;
         self.visible_objects = visible_mask.iter().filter(|visible| **visible).count();
@@ -1139,6 +1220,7 @@ impl Drop for HeadlessRenderer {
                 text.destroy(&self.device, &mut self.allocator);
             }
             ManuallyDrop::drop(&mut self.pipeline);
+            ManuallyDrop::drop(&mut self.transparent_pipeline);
             drop(self.shadow_pipeline.take());
             if let Some(shadow) = self.shadow.take() {
                 shadow.destroy(&self.device, &mut self.allocator);
@@ -1236,11 +1318,13 @@ mod tests {
                     texture: Some(texture),
                     ..Default::default()
                 },
+                transparent: false,
             },
             Object {
                 mesh: ground,
                 model: Mat4::IDENTITY,
                 material: Material::default(),
+                transparent: false,
             },
         ];
         let position = Vec3::new(3.0, 3.0, 5.0);
@@ -1513,6 +1597,7 @@ mod tests {
             mesh: objects[0].mesh,
             material: objects[0].material,
             model: translate(&Vec3::new(-1.5, 0.0, 0.0)),
+            transparent: false,
         };
         objects.insert(1, other);
         let mut config = shadow_test_config();
@@ -1757,6 +1842,7 @@ mod tests {
             mesh: renderer.mesh(),
             model: Mat4::IDENTITY,
             material: Material::default(),
+            transparent: false,
         }];
         let first = renderer
             .render_frame(&objects, camera, &DirectionalLight::default(), &[])
@@ -1793,6 +1879,7 @@ mod tests {
             mesh: renderer.mesh(),
             model: Mat4::IDENTITY,
             material: Material::default(),
+            transparent: false,
         }];
         let pixels = renderer
             .render_frame(&objects, camera, &DirectionalLight::default(), &[])
@@ -1835,6 +1922,7 @@ mod tests {
             mesh: renderer.mesh(),
             model: Mat4::IDENTITY,
             material: Material::default(),
+            transparent: false,
         }];
         // Zero point lights: proves "zero points changes nothing" by reusing spec 013's existing
         // baseline golden rather than a new one — this scene is otherwise byte-for-byte the same as
@@ -1869,6 +1957,7 @@ mod tests {
             mesh: renderer.mesh(),
             model: Mat4::IDENTITY,
             material: Material::default(),
+            transparent: false,
         }];
         let point_lights = [PointLight {
             position: Vec3::new(1.5, 0.0, 0.0),
@@ -1905,6 +1994,7 @@ mod tests {
             mesh: renderer.mesh(),
             model: Mat4::IDENTITY,
             material: Material::default(),
+            transparent: false,
         }];
         // Two overlapping lights at the same position, pure red and pure blue: if contributions add
         // linearly the lit region should read magenta-ish rather than either pure color.
@@ -1950,6 +2040,7 @@ mod tests {
             mesh: renderer.mesh(),
             model: Mat4::IDENTITY,
             material: Material::default(),
+            transparent: false,
         }];
         // Far outside its own range (distance from the unit cube is ~17 units, range is 1): should
         // contribute nothing, so the frame must match the same zero-point baseline golden.
@@ -1989,6 +2080,7 @@ mod tests {
             mesh: renderer.mesh(),
             model: Mat4::IDENTITY,
             material: Material::default(),
+            transparent: false,
         }];
         // All MAX_POINT_LIGHTS slots filled, dim and evenly spaced around the cube. If ambient were
         // wrongly multiplied by point-light count, this scene would be visibly blown out relative to
@@ -2039,6 +2131,7 @@ mod tests {
             mesh,
             model: crate::math::translate(&crate::math::Vec3::new(x, 0.0, 0.0)),
             material: material::Material::default(),
+            transparent: false,
         }
     }
 
@@ -2538,6 +2631,7 @@ mod tests {
                 texture: Some(disabled_tex),
                 ..Default::default()
             },
+            transparent: false,
         }];
         let disabled_pixels = disabled_renderer
             .render_frame(
@@ -2568,6 +2662,7 @@ mod tests {
                 texture: Some(generate_tex),
                 ..Default::default()
             },
+            transparent: false,
         }];
         let generate_pixels = generate_renderer
             .render_frame(
@@ -2633,6 +2728,7 @@ mod tests {
                 texture: Some(tex),
                 ..Default::default()
             },
+            transparent: false,
         }];
         let pixels = renderer
             .render_frame(
@@ -2687,6 +2783,7 @@ mod tests {
                 base_color: Vec3::new(0.3, 0.6, 1.0),
                 ..Default::default()
             },
+            transparent: false,
         }];
         let pixels = renderer
             .render_frame(&objects, camera, &DirectionalLight::default(), &[])
@@ -2726,6 +2823,7 @@ mod tests {
                 base_color: Vec3::new(0.3, 0.6, 1.0),
                 ..Default::default()
             },
+            transparent: false,
         }];
         let pixels = renderer
             .render_frame(&objects, camera, &DirectionalLight::default(), &[])
@@ -2736,6 +2834,253 @@ mod tests {
             "/testdata/golden/material_untextured_tint.png"
         ));
         assert_matches_golden(&pixels, 64, 64, golden_path, 2).expect("pixel comparison");
+        assert_eq!(renderer.validation_error_count(), 0);
+    }
+
+    // --- Spec 026 (emissive materials and transparency): GPU acceptance tests ---
+    //
+    // These three tests use direct pixel-value assertions rather than `assert_matches_golden`
+    // (unlike the golden-PNG tests above): there is no pre-existing, real-hardware-generated
+    // golden image for this spec's new scenes, and this implementer has no Vulkan driver to
+    // produce one (see CLAUDE.md's `M2S2_UPDATE_GOLDEN=1` workflow -- that step still needs to run
+    // once on real hardware before these tests are meaningfully exercised). The pixel math below
+    // is derived from `pipeline.rs`'s blend-state constants and the fragment shader's exact
+    // `outColor` formula, but is UNVERIFIED against a real device.
+
+    /// A camera looking straight down -Z at the origin, used by the two-cube tests below so both
+    /// cubes' centers (which share X/Y = 0) project to the same screen pixel regardless of their Z,
+    /// guaranteeing full on-screen overlap.
+    fn straight_on_camera() -> uniform::Camera {
+        use crate::math::{look_at, perspective, to_radians, Vec3};
+        let position = Vec3::new(0.0, 0.0, 5.0);
+        uniform::Camera {
+            position,
+            view: look_at(
+                &position,
+                &Vec3::new(0.0, 0.0, 0.0),
+                &Vec3::new(0.0, 1.0, 0.0),
+            ),
+            proj: perspective(to_radians(45.0), 1.0, 0.1, 10.0),
+        }
+    }
+
+    /// A `DirectionalLight` with zero diffuse color and zero ambient (but a valid, nonzero
+    /// direction, since `DirectionalLight` requires one) -- every fragment's `shaded` and
+    /// `light.ambient * albedo` terms are therefore exactly zero, leaving `outColor` equal to
+    /// `emissive` alone. Isolates emissive from the rest of the lighting model instead of merely
+    /// dimming it.
+    fn zero_light() -> DirectionalLight {
+        use crate::math::Vec3;
+        DirectionalLight {
+            direction: Vec3::new(-0.5, -1.0, -0.3),
+            color: Vec3::new(0.0, 0.0, 0.0),
+            ambient: Vec3::new(0.0, 0.0, 0.0),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a real Vulkan driver"]
+    fn emissive_material_renders_its_color_with_zero_light() {
+        use crate::math::{to_radians, Mat4, Vec3};
+
+        let (vertices, indices) = lit_untextured_cube();
+        let mut renderer =
+            HeadlessRenderer::new((64, 64), &vertices, &indices).expect("headless renderer");
+        // Same camera/cube/extent as `self_test_scene_matches_golden_with_zero_validation_errors`
+        // -- center pixel (32, 32) is confirmed (via that golden) to land on the cube, not the
+        // background clear color.
+        let camera = uniform::Camera {
+            view: crate::math::look_at(
+                &Vec3::new(2.0, 2.0, 2.0),
+                &Vec3::new(0.0, 0.0, 0.0),
+                &Vec3::new(0.0, 1.0, 0.0),
+            ),
+            proj: crate::math::perspective(to_radians(45.0), 1.0, 0.1, 10.0),
+            position: Vec3::new(2.0, 2.0, 2.0),
+        };
+        let emissive = Vec3::new(0.8, 0.2, 0.4);
+        let objects = [Object {
+            mesh: renderer.mesh(),
+            model: Mat4::IDENTITY,
+            material: Material {
+                emissive,
+                ..Default::default()
+            },
+            transparent: false,
+        }];
+        let pixels = renderer
+            .render_frame(&objects, camera, &zero_light(), &[])
+            .expect("render");
+
+        let center = (32 * 64 + 32) * 4;
+        let actual = &pixels[center..center + 4];
+        // `outColor.rgb = ambient(=0) * albedo + shaded(=0) + emissive`, so the rendered pixel
+        // should equal `emissive` alone (scaled to 8-bit), not black -- proving emissive reaches
+        // the shader independent of lighting. Generous tolerance since this is unverified against
+        // real hardware.
+        let expected = [
+            (emissive[0] * 255.0).round() as i16,
+            (emissive[1] * 255.0).round() as i16,
+            (emissive[2] * 255.0).round() as i16,
+            255,
+        ];
+        for (channel, (&got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got as i16 - want).abs() <= 10,
+                "channel {channel}: expected ~{want}, got {got} (pixel {:?})",
+                actual
+            );
+        }
+        assert_eq!(renderer.validation_error_count(), 0);
+    }
+
+    #[test]
+    #[ignore = "needs a real Vulkan driver"]
+    fn transparent_object_blends_with_an_opaque_object_behind_it_instead_of_replacing_it() {
+        use crate::math::{translate, Vec3};
+
+        let (vertices, indices) = lit_untextured_cube();
+        let mut renderer =
+            HeadlessRenderer::new((64, 64), &vertices, &indices).expect("headless renderer");
+        let camera = straight_on_camera();
+        let light = zero_light();
+
+        // Half-alpha texture for the transparent (nearer) cube; its RGB is irrelevant to the final
+        // color (see `zero_light`'s comment -- only emissive reaches `outColor` here), but its
+        // alpha is exactly what the blend equation reads as `srcAlpha`.
+        let half_alpha_tex = renderer
+            .create_texture(&[0, 0, 0, 128], 1, 1)
+            .expect("texture upload");
+
+        let mesh = renderer.mesh();
+        // Farther from the camera (opaque, drawn first, writes depth) and nearer (transparent,
+        // drawn second, depth-tested against the opaque cube's depth but does NOT write depth).
+        let opaque_far = Object {
+            mesh,
+            model: translate(&Vec3::new(0.0, 0.0, -2.0)),
+            material: Material {
+                emissive: Vec3::new(1.0, 0.0, 0.0), // red
+                ..Default::default()
+            },
+            transparent: false,
+        };
+        let transparent_near = Object {
+            mesh,
+            model: translate(&Vec3::new(0.0, 0.0, 0.0)),
+            material: Material {
+                texture: Some(half_alpha_tex),
+                emissive: Vec3::new(0.0, 0.0, 1.0), // blue
+                ..Default::default()
+            },
+            transparent: true,
+        };
+
+        let opaque_alone = renderer
+            .render_frame(&[opaque_far], camera, &light, &[])
+            .expect("opaque-alone render");
+        let combined = renderer
+            .render_frame(&[opaque_far, transparent_near], camera, &light, &[])
+            .expect("combined render");
+
+        let center = (32 * 64 + 32) * 4;
+        let opaque_alone_px = &opaque_alone[center..center + 4];
+        let combined_px = &combined[center..center + 4];
+
+        // The opaque cube alone should render pure red (depth write/test aren't exercised by this
+        // half -- it's just the `zero_light` + emissive baseline from the test above).
+        assert!(
+            (opaque_alone_px[0] as i16 - 255).abs() <= 10 && opaque_alone_px[1] <= 10,
+            "opaque-alone pixel should be ~pure red: {:?}",
+            opaque_alone_px
+        );
+
+        // Combined: standard alpha blending (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) over whatever the
+        // opaque pass already wrote -- blended.rgb = transparent.rgb * srcAlpha +
+        // opaque.rgb * (1 - srcAlpha), with srcAlpha = 128/255 ~ 0.502. This is the one property
+        // that most directly exercises `depth_write: false`: if the transparent cube's draw had
+        // incorrectly discarded the opaque pixel (e.g. depth test misconfigured so the opaque
+        // cube's own color never reached the framebuffer underneath), the result would be pure
+        // blue instead of a red/blue mix.
+        let src_alpha: f64 = 128.0 / 255.0;
+        let expected = [
+            (0.0 * src_alpha + 255.0 * (1.0 - src_alpha)).round() as i16, // red fades, doesn't vanish
+            0,
+            (255.0 * src_alpha + 0.0 * (1.0 - src_alpha)).round() as i16, // blue blends in
+            255,
+        ];
+        for (channel, (&got, want)) in combined_px.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got as i16 - want).abs() <= 20,
+                "channel {channel}: expected ~{want} (blended), got {got} (pixel {:?})",
+                combined_px
+            );
+        }
+        // Explicitly confirm the opaque cube did NOT vanish behind the transparent one (a pure
+        // blue pixel, red == 0, would indicate exactly that failure mode).
+        assert!(
+            combined_px[0] > 20,
+            "opaque-behind cube's red contribution must survive under the transparent cube: {:?}",
+            combined_px
+        );
+        assert_eq!(renderer.validation_error_count(), 0);
+    }
+
+    #[test]
+    #[ignore = "needs a real Vulkan driver"]
+    fn two_overlapping_same_depth_transparent_objects_render_deterministically() {
+        use crate::math::Mat4;
+
+        let (vertices, indices) = lit_untextured_cube();
+        let mut renderer =
+            HeadlessRenderer::new((64, 64), &vertices, &indices).expect("headless renderer");
+        let camera = straight_on_camera();
+        let light = zero_light();
+        let mesh = renderer.mesh();
+
+        // Two transparent cubes at the EXACT same model matrix (identical depth, fully
+        // overlapping) -- the scenario that would z-fight under a depth-WRITING blended pass
+        // (whichever draws second could be randomly occluded by the first's own depth write,
+        // flickering frame to frame on hardware where equal-depth tie-breaking isn't stable).
+        // Neither object here writes depth (`transparent: true`), so there is nothing for the two
+        // draws to z-fight over. This spec does not need (or attempt) to prove a specific blend
+        // ORDER between them (an explicit non-goal -- no sorting) -- only that the result is
+        // stable, not flickering, across repeated renders of the identical scene.
+        let half_alpha_tex = renderer
+            .create_texture(&[0, 0, 0, 128], 1, 1)
+            .expect("texture upload");
+        let a = Object {
+            mesh,
+            model: Mat4::IDENTITY,
+            material: Material {
+                texture: Some(half_alpha_tex),
+                emissive: crate::math::Vec3::new(1.0, 0.0, 0.0),
+                ..Default::default()
+            },
+            transparent: true,
+        };
+        let b = Object {
+            mesh,
+            model: Mat4::IDENTITY,
+            material: Material {
+                texture: Some(half_alpha_tex),
+                emissive: crate::math::Vec3::new(0.0, 0.0, 1.0),
+                ..Default::default()
+            },
+            transparent: true,
+        };
+
+        let first = renderer
+            .render_frame(&[a, b], camera, &light, &[])
+            .expect("first render");
+        let second = renderer
+            .render_frame(&[a, b], camera, &light, &[])
+            .expect("second render");
+        assert_eq!(
+            first, second,
+            "two overlapping, same-depth transparent objects must render identically across \
+             repeated frames of the identical scene -- any difference would indicate \
+             non-deterministic z-fighting from an unintended depth write"
+        );
         assert_eq!(renderer.validation_error_count(), 0);
     }
 
@@ -2792,7 +3137,9 @@ mod tests {
                             color: Vec3::new(0.8, 0.8, 0.8),
                             shininess: 4.0 + ((i as f32 * 12.0) % 128.0),
                         },
+                        emissive: Vec3::new(0.0, 0.0, 0.0),
                     },
+                    transparent: false,
                 }
             })
             .collect()
@@ -2829,6 +3176,7 @@ mod tests {
             mesh,
             model: translate(&Vec3::new(x, 0.0, 0.0)) * Mat4::scale(Vec3::new(0.5, 0.5, 0.5)),
             material: material::Material::default(),
+            transparent: false,
         }
     }
 

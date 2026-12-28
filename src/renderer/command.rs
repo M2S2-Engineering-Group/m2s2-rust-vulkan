@@ -134,6 +134,7 @@ impl FrameContext {
         &mut self,
         device: &VulkanDevice,
         pipeline: &GraphicsPipeline,
+        transparent_pipeline: &GraphicsPipeline,
         swapchain: &VulkanSwapchain,
         depth: &DepthResources,
         uniforms: &mut Uniforms,
@@ -224,6 +225,7 @@ impl FrameContext {
                         object.material.base_color,
                         object.material.specular.color,
                         object.material.specular.shininess,
+                        object.material.emissive,
                     ))
                 })
                 .collect();
@@ -242,6 +244,7 @@ impl FrameContext {
             dev,
             cmd,
             pipeline,
+            transparent_pipeline,
             swapchain,
             depth,
             uniforms.descriptor_set(frame),
@@ -327,6 +330,7 @@ impl FrameContext {
         dev: &ash::Device,
         cmd: vk::CommandBuffer,
         pipeline: &GraphicsPipeline,
+        transparent_pipeline: &GraphicsPipeline,
         swapchain: &VulkanSwapchain,
         depth: &DepthResources,
         descriptor_set: vk::DescriptorSet,
@@ -504,9 +508,16 @@ impl FrameContext {
 
             // e. Bind the per-frame instance buffer once, then each object's own mesh and texture,
             //    then draw the indexed geometry with that object's firstInstance offset into it.
+            //    Spec 026: split by `Object::transparent` into two masked passes over the SAME
+            //    `emit_object_draws` (spec 022's existing masked-run mechanism, reused rather than
+            //    duplicated) -- the opaque pipeline draws every non-transparent visible object
+            //    first, then the transparent pipeline (depth-tested, not depth-writing, blended)
+            //    draws every transparent visible object. `first_instance` in both passes indexes
+            //    into the original, unfiltered `objects` slice.
+            let (opaque_mask, transparent_mask) = opaque_and_transparent_masks(objects, visible);
             emit_object_draws(
                 objects,
-                visible,
+                Some(&opaque_mask),
                 owner,
                 meshes,
                 texture_sets,
@@ -524,6 +535,54 @@ impl FrameContext {
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
                         pipeline.pipeline_layout,
+                        1,
+                        &[set],
+                        &[],
+                    ),
+                    ObjectCommand::DrawIndexed {
+                        index_count,
+                        instance_count,
+                        first_instance,
+                    } => {
+                        dev.cmd_draw_indexed(
+                            cmd,
+                            index_count,
+                            instance_count,
+                            0,
+                            0,
+                            first_instance,
+                        );
+                    }
+                },
+            );
+            // Pipeline layouts are Vulkan-compatible between the opaque/transparent variants (same
+            // set layouts and push-constant ranges), so rebinding the pipeline here needs no
+            // re-bind of set 0/2/(3) -- only the per-draw-run set 1 (texture) below, same as above.
+            dev.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                transparent_pipeline.pipeline,
+            );
+            emit_object_draws(
+                objects,
+                Some(&transparent_mask),
+                owner,
+                meshes,
+                texture_sets,
+                white_set,
+                instance_buffer,
+                |command| match command {
+                    ObjectCommand::BindInstanceBuffer(buffer) => {
+                        dev.cmd_bind_vertex_buffers(cmd, 1, &[buffer], &[0]);
+                    }
+                    ObjectCommand::BindMesh(vertex_buffer, index_buffer) => {
+                        dev.cmd_bind_vertex_buffers(cmd, 0, &[vertex_buffer], &[0]);
+                        dev.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT16);
+                    }
+                    ObjectCommand::BindTexture(set) => dev.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        transparent_pipeline.pipeline_layout,
                         1,
                         &[set],
                         &[],
@@ -781,6 +840,32 @@ fn shadow_sampling_barrier(image: vk::Image) -> vk::ImageMemoryBarrier<'static> 
 /// than once per object. Each run's draw offsets into it via `first_instance` (the index of the
 /// run's first object in `objects`) and covers `instance_count` consecutive instances. Nothing is
 /// emitted for an empty `objects` — there is nothing to bind or draw.
+/// Splits `objects` into two per-index masks partitioning them by `Object::transparent` (spec
+/// 026): `opaque_mask[i]` is true only for a visible, non-transparent object; `transparent_mask[i]`
+/// the complement among visible objects. `visible` follows `emit_object_draws`'s own convention --
+/// `None` means every object is implicitly visible, matching its internal `is_visible` closure --
+/// so the two masks it returns partition exactly the set `emit_object_draws` would otherwise treat
+/// as visible. Feeding each mask to `emit_object_draws` in turn reuses its existing masked-run
+/// mechanism (spec 022) to draw the opaque pass, then the transparent pass, with every
+/// `first_instance` still indexing into the original, unfiltered `objects` slice.
+pub(super) fn opaque_and_transparent_masks(
+    objects: &[Object],
+    visible: Option<&[bool]>,
+) -> (Vec<bool>, Vec<bool>) {
+    let is_visible = |index: usize| visible.map(|mask| mask[index]).unwrap_or(true);
+    let opaque_mask = objects
+        .iter()
+        .enumerate()
+        .map(|(i, object)| is_visible(i) && !object.transparent)
+        .collect();
+    let transparent_mask = objects
+        .iter()
+        .enumerate()
+        .map(|(i, object)| is_visible(i) && object.transparent)
+        .collect();
+    (opaque_mask, transparent_mask)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_object_draws(
     objects: &[Object],
@@ -1103,6 +1188,7 @@ mod tests {
                     specular: specular0,
                     ..Default::default()
                 },
+                transparent: false,
             },
             Object {
                 mesh: mesh_b,
@@ -1112,6 +1198,7 @@ mod tests {
                     specular: specular1,
                     ..Default::default()
                 },
+                transparent: false,
             },
             Object {
                 mesh: mesh_a,
@@ -1121,6 +1208,7 @@ mod tests {
                     specular: specular2,
                     ..Default::default()
                 },
+                transparent: false,
             },
         ];
         let instance_buffer = instances(0xD0);
@@ -1185,6 +1273,29 @@ mod tests {
                     texture,
                     ..Default::default()
                 },
+                transparent: false,
+            })
+            .collect()
+    }
+
+    /// Like `objects_sharing`, but with an explicit per-object `Object::transparent` flag (spec
+    /// 026) instead of always `false` -- one flag per returned object, in order.
+    fn objects_sharing_with_transparency(
+        mesh: mesh::MeshId,
+        texture: Option<crate::renderer::texture::TextureId>,
+        transparent_flags: &[bool],
+    ) -> Vec<Object> {
+        transparent_flags
+            .iter()
+            .enumerate()
+            .map(|(i, &transparent)| Object {
+                mesh,
+                model: crate::math::translate(&crate::math::Vec3::new(i as f32, 0.0, 0.0)),
+                material: Material {
+                    texture,
+                    ..Default::default()
+                },
+                transparent,
             })
             .collect()
     }
@@ -1261,6 +1372,7 @@ mod tests {
                     base_color: crate::math::Vec3::new(1.0, 0.0, 0.0),
                     ..Default::default()
                 },
+                transparent: false,
             },
             Object {
                 mesh: mesh_a,
@@ -1269,6 +1381,7 @@ mod tests {
                     base_color: crate::math::Vec3::new(0.0, 0.0, 1.0),
                     ..Default::default()
                 },
+                transparent: false,
             },
         ];
         let instance_buffer = instances(0xD0);
@@ -1297,6 +1410,7 @@ mod tests {
                     object.material.base_color,
                     object.material.specular.color,
                     object.material.specular.shininess,
+                    object.material.emissive,
                 ))
             })
             .collect();
@@ -1320,6 +1434,7 @@ mod tests {
                 mesh,
                 model: crate::math::translate(&crate::math::Vec3::new(i as f32, 0.0, 0.0)),
                 material: Material::default(),
+                transparent: false,
             })
             .collect();
         let instance_buffer = instances(0xD0);
@@ -1388,6 +1503,7 @@ mod tests {
                 mesh,
                 model: crate::math::translate(&crate::math::Vec3::new(i as f32, 0.0, 0.0)),
                 material: Material::default(),
+                transparent: false,
             })
             .collect();
         let instance_buffer = instances(0xD0);
@@ -1452,6 +1568,7 @@ mod tests {
                 mesh: mesh_a,
                 model: crate::math::translate(&crate::math::Vec3::new(0.0, 0.0, 0.0)),
                 material: Material::default(),
+                transparent: false,
             },
             Object {
                 mesh: mesh_a,
@@ -1460,6 +1577,7 @@ mod tests {
                     texture: tex_same_as_white,
                     ..Default::default()
                 },
+                transparent: false,
             },
         ];
         let instance_buffer = instances(0xD0);
@@ -1496,6 +1614,7 @@ mod tests {
                 mesh: mesh_a,
                 model: crate::math::translate(&crate::math::Vec3::new(0.0, 0.0, 0.0)),
                 material: Material::default(),
+                transparent: false,
             },
             Object {
                 mesh: mesh_a,
@@ -1504,6 +1623,7 @@ mod tests {
                     texture: tex_distinct,
                     ..Default::default()
                 },
+                transparent: false,
             },
         ];
         assert_eq!(
@@ -1537,6 +1657,193 @@ mod tests {
                     index_count: 3,
                     instance_count: 1,
                     first_instance: 1,
+                },
+            ]
+        );
+    }
+
+    // --- Spec 026 (emissive materials and transparency): opaque/transparent pass split ---
+
+    /// Runs the real two-pass sequence (`command::record`'s shape): opaque pass first, then
+    /// transparent pass, each via the existing `record_objects`/`emit_object_draws` harness,
+    /// concatenated in that order.
+    fn record_opaque_then_transparent(
+        objects: &[Object],
+        owner: u64,
+        meshes: &[StoredMesh],
+        sets: &[vk::DescriptorSet],
+        white: vk::DescriptorSet,
+        instance_buffer: vk::Buffer,
+        visible: Option<&[bool]>,
+    ) -> Vec<RecordedCommand> {
+        let (opaque_mask, transparent_mask) = opaque_and_transparent_masks(objects, visible);
+        let mut commands = record_objects(
+            objects,
+            owner,
+            meshes,
+            sets,
+            white,
+            instance_buffer,
+            Some(&opaque_mask),
+        );
+        commands.extend(record_objects(
+            objects,
+            owner,
+            meshes,
+            sets,
+            white,
+            instance_buffer,
+            Some(&transparent_mask),
+        ));
+        commands
+    }
+
+    #[test]
+    fn all_opaque_objects_match_todays_single_pass_output_with_an_empty_transparent_pass() {
+        let white = set(0x10);
+        let owner = crate::renderer::handle::next_owner_id();
+        let meshes = [stored_mesh(0x1000, 0x1001, 3)];
+        let mesh_a = mesh::MeshId::new(owner, 0);
+        let objects = objects_sharing_with_transparency(mesh_a, None, &[false, false, false]);
+        let instance_buffer = instances(0xD0);
+        assert_eq!(
+            record_opaque_then_transparent(
+                &objects,
+                owner,
+                &meshes,
+                &[],
+                white,
+                instance_buffer,
+                None
+            ),
+            vec![
+                // Opaque pass: byte-identical to today's single-pass output for an all-opaque
+                // object list (see `all_objects_sharing_mesh_and_texture_merge_into_one_run`).
+                RecordedCommand::InstanceBuffer(instance_buffer),
+                RecordedCommand::Mesh(
+                    meshes[0].vertex_buffer.buffer,
+                    meshes[0].index_buffer.buffer
+                ),
+                RecordedCommand::Bind(white),
+                RecordedCommand::Draw {
+                    index_count: 3,
+                    instance_count: 3,
+                    first_instance: 0,
+                },
+                // Transparent pass: every object is masked out, so `emit_object_draws` only binds
+                // the (shared) instance buffer and draws nothing.
+                RecordedCommand::InstanceBuffer(instance_buffer),
+            ]
+        );
+    }
+
+    #[test]
+    fn all_transparent_objects_match_todays_single_pass_output_with_an_empty_opaque_pass() {
+        let white = set(0x10);
+        let owner = crate::renderer::handle::next_owner_id();
+        let meshes = [stored_mesh(0x1000, 0x1001, 3)];
+        let mesh_a = mesh::MeshId::new(owner, 0);
+        let objects = objects_sharing_with_transparency(mesh_a, None, &[true, true, true]);
+        let instance_buffer = instances(0xD0);
+        assert_eq!(
+            record_opaque_then_transparent(
+                &objects,
+                owner,
+                &meshes,
+                &[],
+                white,
+                instance_buffer,
+                None
+            ),
+            vec![
+                // Opaque pass: every object is masked out.
+                RecordedCommand::InstanceBuffer(instance_buffer),
+                // Transparent pass: all three objects merge into one run, same shape as the
+                // all-opaque case above.
+                RecordedCommand::InstanceBuffer(instance_buffer),
+                RecordedCommand::Mesh(
+                    meshes[0].vertex_buffer.buffer,
+                    meshes[0].index_buffer.buffer
+                ),
+                RecordedCommand::Bind(white),
+                RecordedCommand::Draw {
+                    index_count: 3,
+                    instance_count: 3,
+                    first_instance: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn interleaved_opaque_and_transparent_objects_draw_opaque_runs_then_transparent_runs_preserving_original_indices(
+    ) {
+        let white = set(0x10);
+        let owner = crate::renderer::handle::next_owner_id();
+        let meshes = [stored_mesh(0x1000, 0x1001, 3)];
+        let mesh_a = mesh::MeshId::new(owner, 0);
+        // opaque, transparent, opaque, transparent -- every object shares the same mesh/texture,
+        // so any merging across runs would only be explained by the transparent flag, not a
+        // mesh/texture change.
+        let objects = objects_sharing_with_transparency(mesh_a, None, &[false, true, false, true]);
+        let instance_buffer = instances(0xD0);
+        assert_eq!(
+            record_opaque_then_transparent(
+                &objects,
+                owner,
+                &meshes,
+                &[],
+                white,
+                instance_buffer,
+                None
+            ),
+            vec![
+                // Opaque pass: objects[0] and objects[2] are each their own run (objects[1]
+                // between them is masked out under the opaque mask, breaking the run exactly like
+                // a culled object would -- spec 022's existing mechanism). `first_instance`
+                // indexes into the ORIGINAL four-object list, not a renumbered two-object subset.
+                RecordedCommand::InstanceBuffer(instance_buffer),
+                RecordedCommand::Mesh(
+                    meshes[0].vertex_buffer.buffer,
+                    meshes[0].index_buffer.buffer
+                ),
+                RecordedCommand::Bind(white),
+                RecordedCommand::Draw {
+                    index_count: 3,
+                    instance_count: 1,
+                    first_instance: 0,
+                },
+                RecordedCommand::Mesh(
+                    meshes[0].vertex_buffer.buffer,
+                    meshes[0].index_buffer.buffer
+                ),
+                RecordedCommand::Bind(white),
+                RecordedCommand::Draw {
+                    index_count: 3,
+                    instance_count: 1,
+                    first_instance: 2,
+                },
+                // Transparent pass: objects[1] and objects[3], same shape in reverse.
+                RecordedCommand::InstanceBuffer(instance_buffer),
+                RecordedCommand::Mesh(
+                    meshes[0].vertex_buffer.buffer,
+                    meshes[0].index_buffer.buffer
+                ),
+                RecordedCommand::Bind(white),
+                RecordedCommand::Draw {
+                    index_count: 3,
+                    instance_count: 1,
+                    first_instance: 1,
+                },
+                RecordedCommand::Mesh(
+                    meshes[0].vertex_buffer.buffer,
+                    meshes[0].index_buffer.buffer
+                ),
+                RecordedCommand::Bind(white),
+                RecordedCommand::Draw {
+                    index_count: 3,
+                    instance_count: 1,
+                    first_instance: 3,
                 },
             ]
         );

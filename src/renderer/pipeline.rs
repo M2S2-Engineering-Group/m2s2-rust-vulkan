@@ -29,8 +29,10 @@ const SHADOW_DEPTH_VERTEX_SHADER: &[u8] = include_bytes!("../../shaders/shadow_d
 /// unpacked into four separate `vec4`s (`model_row0..3`) because the GLSL side reads four distinct
 /// `vec4` instance-rate attribute locations, not one `mat4` attribute, plus the specular
 /// color/shininess packed into a fifth `vec4` (`xyz` = color, `w` = shininess), plus (spec 021) the
-/// material's base-color tint packed into a sixth `vec4` (`xyz` = tint, `w` unused padding). 96
-/// bytes, offsets 0/16/32/48/64/80.
+/// material's base-color tint packed into a sixth `vec4` (`xyz` = tint, `w` unused padding), plus
+/// (spec 026) the material's emissive color packed into a seventh `vec4` (`xyz` = emissive color,
+/// `w` unused padding, same convention as `base_color`'s unused `w`). 112 bytes, offsets
+/// 0/16/32/48/64/80/96.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct InstanceData {
@@ -40,15 +42,18 @@ pub(crate) struct InstanceData {
     pub model_row3: Vec4,
     pub specular: Vec4,
     pub base_color: Vec4,
+    pub emissive: Vec4,
 }
 
-impl From<(Mat4, Vec3, Vec3, f32)> for InstanceData {
+impl From<(Mat4, Vec3, Vec3, f32, Vec3)> for InstanceData {
     /// Extracts each row of a row-major `Mat4` as a `Vec4` via `m2s2-math`'s `Index<usize>` impl on
     /// `Matrix4x4`, which returns row `i`'s four components as `&[f32]` (row-major storage, same
     /// convention as `CameraUniforms`'s `row_major` GLSL qualifier) — `Vec4::from_slice` copies that
     /// into an owned `Vec4`. `specular_color` and `shininess` pack into one `vec4` (`xyz`/`w`);
-    /// `base_color` packs into another (`xyz`/`w`, `w` unused).
-    fn from((model, base_color, specular_color, shininess): (Mat4, Vec3, Vec3, f32)) -> Self {
+    /// `base_color` and `emissive` each pack into their own `vec4` (`xyz`/`w`, `w` unused padding).
+    fn from(
+        (model, base_color, specular_color, shininess, emissive): (Mat4, Vec3, Vec3, f32, Vec3),
+    ) -> Self {
         Self {
             model_row0: Vec4::from_slice(&model[0]),
             model_row1: Vec4::from_slice(&model[1]),
@@ -61,14 +66,15 @@ impl From<(Mat4, Vec3, Vec3, f32)> for InstanceData {
                 shininess,
             ),
             base_color: Vec4::new(base_color[0], base_color[1], base_color[2], 1.0),
+            emissive: Vec4::new(emissive[0], emissive[1], emissive[2], 1.0),
         }
     }
 }
 
-/// Instance binding's six attribute descriptions (locations 4-9), offsets taken from
+/// Instance binding's seven attribute descriptions (locations 4-10), offsets taken from
 /// `InstanceData`'s own field offsets via `std::mem::offset_of!` so they can't drift from the
 /// struct's field order.
-fn instance_attribute_descriptions() -> [vk::VertexInputAttributeDescription; 6] {
+fn instance_attribute_descriptions() -> [vk::VertexInputAttributeDescription; 7] {
     let format = vk::Format::R32G32B32A32_SFLOAT;
     [
         vk::VertexInputAttributeDescription::default()
@@ -101,6 +107,11 @@ fn instance_attribute_descriptions() -> [vk::VertexInputAttributeDescription; 6]
             .binding(1)
             .format(format)
             .offset(std::mem::offset_of!(InstanceData, base_color) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .location(10)
+            .binding(1)
+            .format(format)
+            .offset(std::mem::offset_of!(InstanceData, emissive) as u32),
     ]
 }
 
@@ -137,6 +148,7 @@ pub(super) struct PipelineDescription<'a> {
     pub bindings: &'a [vk::VertexInputBindingDescription],
     pub attributes: &'a [vk::VertexInputAttributeDescription],
     pub depth_test: bool,
+    pub depth_write: bool,
     pub depth_bias: bool,
     pub cull_mode: vk::CullModeFlags,
     pub blend: bool,
@@ -190,9 +202,41 @@ impl GraphicsPipeline {
                 bindings: &bindings,
                 attributes: &attributes,
                 depth_test: true,
+                depth_write: true,
                 depth_bias: false,
                 cull_mode: vk::CullModeFlags::BACK,
                 blend: false,
+                push_ranges: &[],
+            },
+        )
+    }
+
+    /// The transparent (spec 026) sibling of `new`: same shaders, vertex-input layout, and set
+    /// layouts, with depth testing kept on but depth *writing* off and blending on, so a
+    /// transparent object blends with whatever's already in the color attachment instead of fully
+    /// occluding it, and never blocks geometry drawn after it via a depth write.
+    pub(super) fn new_transparent(
+        device: &VulkanDevice,
+        color_format: vk::Format,
+        depth_format: vk::Format,
+        set_layouts: &[vk::DescriptorSetLayout],
+    ) -> Result<Self> {
+        let (bindings, attributes) = scene_bindings_and_attributes();
+        Self::create(
+            device,
+            &[color_format],
+            depth_format,
+            set_layouts,
+            PipelineDescription {
+                vertex_shader: VERTEX_SHADER,
+                fragment_shader: Some(FRAGMENT_SHADER),
+                bindings: &bindings,
+                attributes: &attributes,
+                depth_test: true,
+                depth_write: false,
+                depth_bias: false,
+                cull_mode: vk::CullModeFlags::BACK,
+                blend: true,
                 push_ranges: &[],
             },
         )
@@ -221,9 +265,40 @@ impl GraphicsPipeline {
                 bindings: &bindings,
                 attributes: &attributes,
                 depth_test: true,
+                depth_write: true,
                 depth_bias: false,
                 cull_mode: vk::CullModeFlags::BACK,
                 blend: false,
+                push_ranges: &[],
+            },
+        )
+    }
+
+    /// The transparent (spec 026) sibling of `new_with_shadow`: same `SHADOWS_ENABLED`-compiled
+    /// shaders and set layouts, with depth write off and blending on, mirroring `new_transparent`'s
+    /// flag flip over `new`.
+    pub(super) fn new_with_shadow_transparent(
+        device: &VulkanDevice,
+        color_format: vk::Format,
+        depth_format: vk::Format,
+        set_layouts: &[vk::DescriptorSetLayout],
+    ) -> Result<Self> {
+        let (bindings, attributes) = scene_bindings_and_attributes();
+        Self::create(
+            device,
+            &[color_format],
+            depth_format,
+            set_layouts,
+            PipelineDescription {
+                vertex_shader: SHADOW_VERTEX_SHADER,
+                fragment_shader: Some(SHADOW_FRAGMENT_SHADER),
+                bindings: &bindings,
+                attributes: &attributes,
+                depth_test: true,
+                depth_write: false,
+                depth_bias: false,
+                cull_mode: vk::CullModeFlags::BACK,
+                blend: true,
                 push_ranges: &[],
             },
         )
@@ -251,6 +326,7 @@ impl GraphicsPipeline {
                 bindings: &bindings,
                 attributes: &attributes,
                 depth_test: true,
+                depth_write: true,
                 depth_bias: true,
                 cull_mode: vk::CullModeFlags::BACK,
                 blend: false,
@@ -344,7 +420,7 @@ impl GraphicsPipeline {
         // Scene geometry tests/writes depth; text overlays disable both.
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(description.depth_test)
-            .depth_write_enable(description.depth_test)
+            .depth_write_enable(description.depth_write)
             .depth_compare_op(vk::CompareOp::LESS)
             .depth_bounds_test_enable(false)
             .stencil_test_enable(false);
@@ -481,13 +557,14 @@ mod tests {
 
     #[test]
     fn instance_data_matches_shader_layout() {
-        assert_eq!(std::mem::size_of::<InstanceData>(), 96);
+        assert_eq!(std::mem::size_of::<InstanceData>(), 112);
         assert_eq!(std::mem::offset_of!(InstanceData, model_row0), 0);
         assert_eq!(std::mem::offset_of!(InstanceData, model_row1), 16);
         assert_eq!(std::mem::offset_of!(InstanceData, model_row2), 32);
         assert_eq!(std::mem::offset_of!(InstanceData, model_row3), 48);
         assert_eq!(std::mem::offset_of!(InstanceData, specular), 64);
         assert_eq!(std::mem::offset_of!(InstanceData, base_color), 80);
+        assert_eq!(std::mem::offset_of!(InstanceData, emissive), 96);
     }
 
     #[test]
@@ -496,7 +573,8 @@ mod tests {
         let base_color = Vec3::new(0.2, 0.4, 0.6);
         let specular_color = Vec3::new(0.4, 0.5, 0.6);
         let shininess = 32.0;
-        let instance = InstanceData::from((model, base_color, specular_color, shininess));
+        let emissive = Vec3::new(0.7, 0.1, 0.9);
+        let instance = InstanceData::from((model, base_color, specular_color, shininess, emissive));
         assert_eq!(instance.model_row0, Vec4::from_slice(&model[0]));
         assert_eq!(instance.model_row1, Vec4::from_slice(&model[1]));
         assert_eq!(instance.model_row2, Vec4::from_slice(&model[2]));
@@ -514,6 +592,12 @@ mod tests {
             instance.base_color,
             Vec4::new(base_color[0], base_color[1], base_color[2], 1.0)
         );
+        // `emissive`'s `w` is unused padding, same convention as `base_color`'s: assert it's the
+        // fixed filler value (1.0) this conversion always writes, not that it's meaningful.
+        assert_eq!(
+            instance.emissive,
+            Vec4::new(emissive[0], emissive[1], emissive[2], 1.0)
+        );
     }
 
     #[test]
@@ -525,9 +609,9 @@ mod tests {
     }
 
     #[test]
-    fn instance_attributes_occupy_locations_4_through_9_on_binding_1() {
+    fn instance_attributes_occupy_locations_4_through_10_on_binding_1() {
         let attrs = instance_attribute_descriptions();
-        assert_eq!(attrs.len(), 6);
+        assert_eq!(attrs.len(), 7);
         for (i, attr) in attrs.iter().enumerate() {
             assert_eq!(attr.location, 4 + i as u32);
             assert_eq!(attr.binding, 1);
@@ -539,6 +623,7 @@ mod tests {
         assert_eq!(attrs[3].offset, 48);
         assert_eq!(attrs[4].offset, 64);
         assert_eq!(attrs[5].offset, 80);
+        assert_eq!(attrs[6].offset, 96);
     }
 
     // SPIR-V's first word is a fixed magic number; a correctly compiled .spv always starts with it.

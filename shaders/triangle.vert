@@ -34,6 +34,10 @@ layout(location = 7) in vec4 inModelRow3;
 layout(location = 8) in vec4 inSpecular;
 // Material base-color tint (spec 021): `xyz` = tint, `w` unused padding.
 layout(location = 9) in vec4 inBaseColor;
+// Material emissive color (spec 026): `xyz` = emissive color, `w` unused padding, same convention
+// as inBaseColor's unused `w`. Unconditional (not gated on SHADOWS_ENABLED) -- every object has an
+// emissive term, defaulting to (0,0,0), a no-op add.
+layout(location = 10) in vec4 inEmissive;
 
 layout(location = 0) out vec3 fragColor;
 layout(location = 1) out vec2 fragUV;
@@ -41,8 +45,9 @@ layout(location = 2) out vec3 fragNormal;
 layout(location = 3) out vec3 fragWorldPos;
 layout(location = 4) flat out vec4 fragSpecular;
 layout(location = 5) flat out vec4 fragBaseColor;
+layout(location = 6) flat out vec4 fragEmissive;
 #ifdef SHADOWS_ENABLED
-layout(location = 6) out vec4 fragLightSpacePos;
+layout(location = 7) out vec4 fragLightSpacePos;
 #endif
 
 void main() {
@@ -66,6 +71,7 @@ void main() {
     fragNormal = normalMatrix * inNormal;
     fragSpecular = inSpecular;
     fragBaseColor = inBaseColor;
+    fragEmissive = inEmissive;
 #ifdef SHADOWS_ENABLED
     fragLightSpacePos = light.lightViewProj * worldPos;
 #endif

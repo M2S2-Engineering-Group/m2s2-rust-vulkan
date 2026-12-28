@@ -87,6 +87,11 @@ pub struct VulkanRenderer {
     // Constructed after swapchain; torn down before it in Drop (reverse construction order), so
     // the full destroy chain is frame_context -> pipeline -> swapchain -> device -> instance.
     pub(crate) pipeline: ManuallyDrop<pipeline::GraphicsPipeline>,
+    // Spec 026: the transparent sibling of `pipeline` (depth-tested, not depth-writing, blended),
+    // matching whichever shadow-enabled-or-not variant `pipeline` currently is -- built, torn
+    // down, and rebuilt in lockstep with it at every site that touches `pipeline` below, so the
+    // two can never disagree about which shader variant they're paired with.
+    pub(crate) transparent_pipeline: ManuallyDrop<pipeline::GraphicsPipeline>,
     pub(crate) frame_context: ManuallyDrop<command::FrameContext>,
     // Per-frame camera uniforms + descriptor sets, and the depth attachment. Like the buffers (and for
     // the same reason — freeing their allocations needs `&mut Allocator`), these are NOT
@@ -267,11 +272,21 @@ impl VulkanRenderer {
                     light.as_ref().unwrap().descriptor_set_layout(),
                 ],
             )?;
+            let transparent_pipeline = pipeline::GraphicsPipeline::new_transparent(
+                &device,
+                swapchain.format,
+                depth.as_ref().unwrap().format(),
+                &[
+                    uniforms.as_ref().unwrap().descriptor_set_layout(),
+                    layout,
+                    light.as_ref().unwrap().descriptor_set_layout(),
+                ],
+            )?;
             let frame_context = command::FrameContext::new(&device, swapchain.images.len())?;
 
-            Ok((pipeline, frame_context))
+            Ok((pipeline, transparent_pipeline, frame_context))
         })();
-        let (pipeline, frame_context) = match resources {
+        let (pipeline, transparent_pipeline, frame_context) = match resources {
             Ok(resources) => resources,
             Err(error) => {
                 if let Some(resource) = instance_buffer.take() {
@@ -317,6 +332,7 @@ impl VulkanRenderer {
             device: ManuallyDrop::new(device),
             swapchain: ManuallyDrop::new(swapchain),
             pipeline: ManuallyDrop::new(pipeline),
+            transparent_pipeline: ManuallyDrop::new(transparent_pipeline),
             frame_context: ManuallyDrop::new(frame_context),
             uniforms: Some(uniforms),
             depth: Some(depth),
@@ -418,15 +434,19 @@ impl VulkanRenderer {
 
     /// Build the main scene pipeline matching `shadow`: the shadow-enabled 4-set variant
     /// (`pipeline::GraphicsPipeline::new_with_shadow`) when `Some`, the plain 3-set variant
-    /// (`pipeline::GraphicsPipeline::new`) when `None`. Shared by every call site that
-    /// (re)builds the main pipeline -- the apply-pending-shadow-config path (Section
-    /// `render_objects_with_text`) and the format-change rebuild it falls through to -- so the
-    /// variant-selection logic lives in exactly one place.
+    /// (`pipeline::GraphicsPipeline::new`) when `None`. `transparent` (spec 026) additionally
+    /// selects the depth-write-off/blended sibling of whichever variant `shadow` selects --
+    /// `shadow::scene_pipeline` is still the one place that decides shadow-enabled-or-not, so
+    /// `self.pipeline`/`self.transparent_pipeline` can never disagree about which shader variant
+    /// they're paired with. Shared by every call site that (re)builds the main pipeline -- the
+    /// apply-pending-shadow-config path (Section `render_objects_with_text`) and the
+    /// format-change rebuild it falls through to.
     fn build_main_pipeline(
         &self,
         color_format: vk::Format,
         depth_format: vk::Format,
         shadow: Option<&shadow::ShadowResources>,
+        transparent: bool,
     ) -> Result<pipeline::GraphicsPipeline> {
         shadow::scene_pipeline(
             &self.device,
@@ -437,6 +457,7 @@ impl VulkanRenderer {
                 self.light.as_ref().unwrap().descriptor_set_layout(),
             ],
             shadow,
+            transparent,
         )
     }
 
@@ -477,6 +498,7 @@ impl VulkanRenderer {
                 mesh,
                 model,
                 material: Material::default(),
+                transparent: false,
             }],
             camera,
         )
@@ -575,6 +597,10 @@ impl VulkanRenderer {
                 &mut self.pipeline,
                 ManuallyDrop::new(replacement.scene_pipeline),
             )));
+            drop(ManuallyDrop::into_inner(std::mem::replace(
+                &mut self.transparent_pipeline,
+                ManuallyDrop::new(replacement.transparent_scene_pipeline),
+            )));
             drop(std::mem::replace(
                 &mut self.shadow_pipeline,
                 replacement.depth_pipeline,
@@ -599,9 +625,21 @@ impl VulkanRenderer {
                 current_formats.0,
                 current_formats.1,
                 self.shadow.as_ref(),
+                false,
+            )?;
+            let transparent_pipeline = self.build_main_pipeline(
+                current_formats.0,
+                current_formats.1,
+                self.shadow.as_ref(),
+                true,
             )?;
             let old = std::mem::replace(&mut self.pipeline, ManuallyDrop::new(pipeline));
             drop(ManuallyDrop::into_inner(old));
+            let old_transparent = std::mem::replace(
+                &mut self.transparent_pipeline,
+                ManuallyDrop::new(transparent_pipeline),
+            );
+            drop(ManuallyDrop::into_inner(old_transparent));
             self.pipeline_formats = current_formats;
         }
 
@@ -632,6 +670,7 @@ impl VulkanRenderer {
         let outcome = self.frame_context.draw_frame(
             &self.device,
             &self.pipeline,
+            &self.transparent_pipeline,
             &self.swapchain,
             self.depth.as_ref().unwrap(),
             self.uniforms.as_mut().unwrap(),
@@ -671,29 +710,36 @@ impl VulkanRenderer {
             let mut draw_calls = 0usize;
             let mut indices = 0u64;
             let mut instances = 0usize;
-            command::emit_object_draws(
-                objects,
-                Some(visible_mask.as_slice()),
-                self.owner_id,
-                &self.meshes,
-                &self.texture_sets,
-                self.white_set,
-                vk::Buffer::null(),
-                |command| {
-                    if let ObjectCommand::DrawIndexed {
-                        index_count,
-                        instance_count,
-                        ..
-                    } = command
-                    {
-                        draw_calls += 1;
-                        indices = indices.saturating_add(
-                            u64::from(index_count).saturating_mul(u64::from(instance_count)),
-                        );
-                        instances = instances.saturating_add(instance_count as usize);
-                    }
-                },
-            );
+            // Spec 026: re-walk both the opaque and transparent passes `draw_frame`/`record`
+            // actually recorded above, not just one combined pass, so these counters stay
+            // accurate once some objects are transparent.
+            let (opaque_mask, transparent_mask) =
+                command::opaque_and_transparent_masks(objects, Some(visible_mask.as_slice()));
+            for mask in [&opaque_mask, &transparent_mask] {
+                command::emit_object_draws(
+                    objects,
+                    Some(mask),
+                    self.owner_id,
+                    &self.meshes,
+                    &self.texture_sets,
+                    self.white_set,
+                    vk::Buffer::null(),
+                    |command| {
+                        if let ObjectCommand::DrawIndexed {
+                            index_count,
+                            instance_count,
+                            ..
+                        } = command
+                        {
+                            draw_calls += 1;
+                            indices = indices.saturating_add(
+                                u64::from(index_count).saturating_mul(u64::from(instance_count)),
+                            );
+                            instances = instances.saturating_add(instance_count as usize);
+                        }
+                    },
+                );
+            }
             self.scene_draw_calls = draw_calls;
             self.submitted_indices = indices;
             self.scene_instances = instances;
@@ -791,7 +837,7 @@ impl VulkanRenderer {
     /// use m2s2_rust_vulkan::math::Mat4;
     /// fn draw(renderer: &mut VulkanRenderer, vertices: &[Vertex], indices: &[Index], camera: Camera) -> Result<()> {
     ///     let mesh = renderer.create_mesh(vertices, indices)?;
-    ///     let objects = [Object { mesh, model: Mat4::IDENTITY, material: Material::default() }];
+    ///     let objects = [Object { mesh, model: Mat4::IDENTITY, material: Material::default(), transparent: false }];
     ///     renderer.render_objects(&objects, camera)?;
     ///     renderer.render_frame(mesh, Mat4::IDENTITY, camera)
     /// }
@@ -849,8 +895,8 @@ impl Drop for VulkanRenderer {
             std::mem::forget(std::mem::take(&mut self.textures));
             std::mem::forget(std::mem::take(&mut self.meshes));
             std::mem::forget(self._window.take());
-            // The `ManuallyDrop` owners (instance/device/swapchain/pipeline/frame_context/allocator)
-            // are intentionally never dropped here, so they leak too.
+            // The `ManuallyDrop` owners (instance/device/swapchain/pipeline/transparent_pipeline/
+            // frame_context/allocator) are intentionally never dropped here, so they leak too.
             return;
         }
 
@@ -870,9 +916,10 @@ impl Drop for VulkanRenderer {
             }
             // Pipeline before uniforms: its pipeline layout references the descriptor-set layout
             // that `uniforms` owns and destroys (and, when the shadow-enabled variant is active,
-            // `shadow`'s layout too -- so `shadow_pipeline`/`pipeline` must both go before
-            // `shadow` is destroyed below).
+            // `shadow`'s layout too -- so `shadow_pipeline`/`pipeline`/`transparent_pipeline` must
+            // all go before `shadow` is destroyed below).
             ManuallyDrop::drop(&mut self.pipeline);
+            ManuallyDrop::drop(&mut self.transparent_pipeline);
             // `shadow_pipeline` is a plain `Option` (not `ManuallyDrop`): its `Drop` impl destroys
             // the Vulkan pipeline/layout via its own cloned device handle, needing no allocator,
             // so a normal drop suffices here -- it just must happen before `shadow`'s descriptor

@@ -13,4 +13,5 @@ pub struct Object {
     pub model: Mat4,
     pub mesh: MeshId,
     pub material: Material,
+    pub transparent: bool,
 }

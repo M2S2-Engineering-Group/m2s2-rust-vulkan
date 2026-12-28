@@ -301,6 +301,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             texture: Some(ground_texture),
             ..Default::default()
         },
+        transparent: false,
     };
 
     renderer.set_directional_light(DirectionalLight {
@@ -446,6 +447,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         mesh: *mesh,
                         model: chassis_model,
                         material: *material,
+                        transparent: false,
                     });
                 }
                 let turret_model = turret_pivot * part_local_correction;
@@ -454,6 +456,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         mesh: *mesh,
                         model: turret_model,
                         material: *material,
+                        transparent: false,
                     });
                 }
                 let gun_model = gun_pivot * part_local_correction;
@@ -462,6 +465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         mesh: *mesh,
                         model: gun_model,
                         material: *material,
+                        transparent: false,
                     });
                 }
                 objects.push(ground_object);

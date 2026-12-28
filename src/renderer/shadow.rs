@@ -538,17 +538,27 @@ pub(super) struct ShadowReplacement {
     pub resources: Option<ShadowResources>,
     pub depth_pipeline: Option<super::pipeline::GraphicsPipeline>,
     pub scene_pipeline: super::pipeline::GraphicsPipeline,
+    // Spec 026: the transparent sibling of `scene_pipeline`, matching the SAME shadow-enabled-or-not
+    // decision (built from the same `shadow` argument in the same call), so the two main-scene
+    // pipelines can never disagree about which shader variant they're paired with.
+    pub transparent_scene_pipeline: super::pipeline::GraphicsPipeline,
 }
 
+/// Builds the main-scene pipeline matching `shadow` (the shadow-enabled-or-not decision, made here
+/// and nowhere else): the shadow-enabled 4-set variant when `Some`, the plain 3-set variant when
+/// `None`. `transparent` additionally selects the depth-write-off/blended sibling of whichever
+/// variant `shadow` selects (spec 026) -- the one parameter that can vary independently of the
+/// shadow decision.
 pub(super) fn scene_pipeline(
     device: &VulkanDevice,
     formats: (vk::Format, vk::Format),
     layouts: [vk::DescriptorSetLayout; 3],
     shadow: Option<&ShadowResources>,
+    transparent: bool,
 ) -> Result<super::pipeline::GraphicsPipeline> {
     use super::pipeline::GraphicsPipeline;
-    match shadow {
-        Some(shadow) => GraphicsPipeline::new_with_shadow(
+    match (shadow, transparent) {
+        (Some(shadow), false) => GraphicsPipeline::new_with_shadow(
             device,
             formats.0,
             formats.1,
@@ -559,7 +569,19 @@ pub(super) fn scene_pipeline(
                 shadow.descriptor_set_layout(),
             ],
         ),
-        None => GraphicsPipeline::new(device, formats.0, formats.1, &layouts),
+        (Some(shadow), true) => GraphicsPipeline::new_with_shadow_transparent(
+            device,
+            formats.0,
+            formats.1,
+            &[
+                layouts[0],
+                layouts[1],
+                layouts[2],
+                shadow.descriptor_set_layout(),
+            ],
+        ),
+        (None, false) => GraphicsPipeline::new(device, formats.0, formats.1, &layouts),
+        (None, true) => GraphicsPipeline::new_transparent(device, formats.0, formats.1, &layouts),
     }
 }
 
@@ -573,10 +595,19 @@ impl ShadowReplacement {
         layouts: [vk::DescriptorSetLayout; 3],
     ) -> Result<Self> {
         let Some(resolution) = resolution else {
+            let opaque = scene_pipeline(device, formats, layouts, None, false)?;
+            let transparent = match scene_pipeline(device, formats, layouts, None, true) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    drop(opaque);
+                    return Err(error);
+                }
+            };
             return Ok(Self {
                 resources: None,
                 depth_pipeline: None,
-                scene_pipeline: scene_pipeline(device, formats, layouts, None)?,
+                scene_pipeline: opaque,
+                transparent_scene_pipeline: transparent,
             });
         };
         let resources = ShadowResources::new(device, instance, allocator, resolution)?;
@@ -591,18 +622,29 @@ impl ShadowReplacement {
                 return Err(error);
             }
         };
-        match scene_pipeline(device, formats, layouts, Some(&resources)) {
-            Ok(scene_pipeline) => Ok(Self {
-                resources: Some(resources),
-                depth_pipeline: Some(depth_pipeline),
-                scene_pipeline,
-            }),
+        let opaque = match scene_pipeline(device, formats, layouts, Some(&resources), false) {
+            Ok(pipeline) => pipeline,
             Err(error) => {
                 drop(depth_pipeline);
                 resources.destroy(device, allocator);
-                Err(error)
+                return Err(error);
             }
-        }
+        };
+        let transparent = match scene_pipeline(device, formats, layouts, Some(&resources), true) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                drop(opaque);
+                drop(depth_pipeline);
+                resources.destroy(device, allocator);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            resources: Some(resources),
+            depth_pipeline: Some(depth_pipeline),
+            scene_pipeline: opaque,
+            transparent_scene_pipeline: transparent,
+        })
     }
 }
 

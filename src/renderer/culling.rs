@@ -259,11 +259,13 @@ mod tests {
             model: Mat4::IDENTITY,
             mesh: mesh_id,
             material: Material::default(),
+            transparent: false,
         };
         let far = Object {
             model: translate(&Vec3::new(1000.0, 0.0, 0.0)),
             mesh: mesh_id,
             material: Material::default(),
+            transparent: false,
         };
         let objects = [near, far, near]; // visible, culled, visible
 
@@ -289,11 +291,13 @@ mod tests {
             model: Mat4::IDENTITY,
             mesh: mesh_id,
             material: Material::default(),
+            transparent: false,
         };
         let far = Object {
             model: translate(&Vec3::new(1000.0, 0.0, 0.0)),
             mesh: mesh_id,
             material: Material::default(),
+            transparent: false,
         };
         // near, near (consecutive, same mesh, both visible), far (culled).
         let objects = [near, near, far];
@@ -339,11 +343,13 @@ mod tests {
             model: Mat4::IDENTITY,
             mesh: mesh_id,
             material: Material::default(),
+            transparent: false,
         };
         let far = Object {
             model: translate(&Vec3::new(1000.0, 0.0, 0.0)),
             mesh: mesh_id,
             material: Material::default(),
+            transparent: false,
         };
         let objects = [near, far, near];
         let mask = visible_mask(&objects, test_view_proj(), owner, &meshes);

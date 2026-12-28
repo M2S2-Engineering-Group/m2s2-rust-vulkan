@@ -403,6 +403,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             specular: specular[0],
                             ..Default::default()
                         },
+                        transparent: false,
                     },
                     Object {
                         mesh: cube_mesh,
@@ -412,11 +413,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             specular: specular[1],
                             ..Default::default()
                         },
+                        transparent: false,
                     },
                     Object {
                         mesh: ground_mesh,
                         model: Mat4::IDENTITY,
                         material: Material::default(),
+                        transparent: false,
                     },
                 ];
                 // Free-fly camera: arrow keys rotate (yaw/pitch), WASD move relative to the facing.

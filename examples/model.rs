@@ -101,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 base_color: loaded_mesh.base_color_factor,
                 ..Default::default()
             },
+            transparent: false,
         });
     }
     log::info!(

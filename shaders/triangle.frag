@@ -7,8 +7,10 @@ layout(location = 3) in vec3 fragWorldPos;
 layout(location = 4) flat in vec4 fragSpecular;
 // Material base-color tint (spec 021): `rgb` = tint, `a` unused padding.
 layout(location = 5) flat in vec4 fragBaseColor;
+// Material emissive color (spec 026): `rgb` = emissive color, `a` unused padding.
+layout(location = 6) flat in vec4 fragEmissive;
 #ifdef SHADOWS_ENABLED
-layout(location = 6) in vec4 fragLightSpacePos;
+layout(location = 7) in vec4 fragLightSpacePos;
 #endif
 
 layout(set = 1, binding = 0) uniform sampler2D tex;
@@ -151,5 +153,8 @@ void main() {
         }
     }
 
-    outColor = vec4(light.ambient * albedo.rgb + shaded, albedo.a);
+    // Emissive (spec 026): added after ambient + directional + point lighting, so it reads as
+    // self-lit at any light level, including a scene with no light at all. Defaults to (0,0,0), a
+    // no-op add for every pre-026 Material.
+    outColor = vec4(light.ambient * albedo.rgb + shaded + fragEmissive.rgb, albedo.a);
 }
