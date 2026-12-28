@@ -116,6 +116,11 @@ management their own way).
       (`AnimationClip`/`Keyframe`, `sample_pose`, `advance_playback_time`, `animate_object`,
       `animated_model_matrix`), lifted from a downstream consumer's own working sampler — no
       skinning, no scene-graph involvement — [spec 024](specs/024-generic-keyframe-animation.md).
+- [x] **Emissive materials & transparency**: self-lit `emissive` tint on `Material` (additive, no
+      HDR/tonemapping) and a per-object `transparent` draw pass (dynamic rendering, blend enabled,
+      depth-tested but not depth-writing) for a small number of simultaneous glowing/translucent
+      objects; no back-to-front sorting or general transparency system — [spec
+      026](specs/026-emissive-materials-and-transparency.md).
 
 **Milestone**: load and render an external glTF model with materials, through the resource-handle API rather
 than raw Vulkan handles.
