@@ -112,6 +112,10 @@ management their own way).
 - [x] **Frustum culling**: basic visibility culling before draw submission — per-mesh
       `BoundingVolume` (sphere/AABB) choice, camera-frustum test applied before the main pass's
       draw submission; the shadow pass always renders the full scene — [spec 022](specs/022-frustum-culling.md).
+- [x] **Generic keyframe animation**: format-agnostic per-part rigid-transform sampling/playback
+      (`AnimationClip`/`Keyframe`, `sample_pose`, `advance_playback_time`, `animate_object`,
+      `animated_model_matrix`), lifted from a downstream consumer's own working sampler — no
+      skinning, no scene-graph involvement — [spec 024](specs/024-generic-keyframe-animation.md).
 
 **Milestone**: load and render an external glTF model with materials, through the resource-handle API rather
 than raw Vulkan handles.
